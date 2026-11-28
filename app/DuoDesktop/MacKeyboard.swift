@@ -195,8 +195,20 @@ enum SpecialKeysLayout {
         }
     }
 
+    /// On a Mac the "…" page has Input and Emoji in esc's and tab's places, the way out of a stuck keyboard
+    /// (a way to change the Mac's keyboard type if it gets stuck on the wrong one):
+    /// Input is ⌃Space (the Mac's "Select the previous input source"), Emoji is ⌃⌘Space (the emoji & symbols picker).
+    static func macMore(_ id: String) -> Cell? {
+        switch id {
+        case "escape": .shortcut(.inputSource)
+        case "tab": .shortcut(.emojiPicker)
+        default: nil
+        }
+    }
+
     static func cell(_ id: String, functionKeys: Bool, windows: Bool = false) -> Cell {
         if functionKeys, windows, let c = windowsMore(id) { return c }
+        if functionKeys, !windows, let c = macMore(id) { return c }
         if functionKeys, let k = moreSwap[id] { return .key(k.widened(1)) }
         if let s = MacShortcut.all.first(where: { $0.id == id }) { return .shortcut(s) }
         guard let k = keysByID[id] else { preconditionFailure("SpecialKeysLayout.table: no key \(id)") }
@@ -321,12 +333,18 @@ enum SixteenTenKeysLayout {
     static let moreGap: CGFloat = 4
     static let more: [[String]] = [
         ["F1", "F2", "F3", "F4", "F5", "F6", "save", "find", "switchapp", "spotlight"],
-        ["F7", "F8", "F9", "F10", "F11", "F12", "close", "quit", "escape", "tab"],
+        ["F7", "F8", "F9", "F10", "F11", "F12", "close", "quit", "input", "emoji"],
         ["control", "option", "command", "shift", "home", "pageup", "pagedown", "end", "forwarddelete", "fblock"],
     ]
 
-    static func rows(functionKeys: Bool) -> [[Cell]] {
-        (functionKeys ? more : normal).map { $0.map(SpecialKeysLayout.anyCell) }
+    /// `windows`: a PC keeps esc and tab in Input's and Emoji's places (its 16:10 "…" page is unchanged).
+    static func rows(functionKeys: Bool, windows: Bool = false) -> [[Cell]] {
+        (functionKeys ? more : normal).map { row in
+            row.map { id in
+                guard windows else { return SpecialKeysLayout.anyCell(id) }
+                return SpecialKeysLayout.anyCell(["input": "escape", "emoji": "tab"][id] ?? id)
+            }
+        }
     }
 
     /// A "more" key's width in a keys area `width` points wide.
@@ -441,6 +459,12 @@ struct MacShortcut: Identifiable, Equatable {
                                         modifiers: .control, keyFlags: MacKeyFlags.arrow)
     static let spaceLeft = MacShortcut(id: "spaceleft", title: "Space to the left", symbol: nil, code: 123,
                                        modifiers: .control, keyFlags: MacKeyFlags.arrow)
+
+    /// The Mac "…" page's way out of a stuck keyboard (`SpecialKeysLayout.macMore`): ⌃Space selects the previous
+    /// input source; ⌃⌘Space opens or closes the emoji & symbols picker. Space is key code 49.
+    static let inputSource = MacShortcut(id: "input", title: "Input", symbol: nil, code: 49, modifiers: .control)
+    static let emojiPicker = MacShortcut(id: "emoji", title: "Emoji", symbol: nil, code: 49,
+                                         modifiers: [.control, .command])
 
     static let all: [MacShortcut] = [copy, paste, cut, undo, redo, selectAll, save, find, switchApp, spotlight,
                                      closeWindow, quit]

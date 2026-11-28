@@ -79,7 +79,7 @@ final class SixteenTenViewTests: XCTestCase {
         XCTAssertEqual(Set(more.joined()).count, 30)
         XCTAssertEqual(more, [
             ["F1", "F2", "F3", "F4", "F5", "F6", "save", "find", "switchapp", "spotlight"],
-            ["F7", "F8", "F9", "F10", "F11", "F12", "close", "quit", "escape", "tab"],
+            ["F7", "F8", "F9", "F10", "F11", "F12", "close", "quit", "input", "emoji"],
             ["control", "option", "command", "shift", "home", "pageup", "pagedown", "end", "forwarddelete", "fblock"],
         ])
     }

@@ -1386,6 +1386,8 @@ final class KeySizeTests: XCTestCase {
         wanted["k-up"] = "k-pageup"
         wanted["k-down"] = "k-pagedown"
         wanted["k-right"] = "k-end"
+        wanted["k-escape"] = "s-input"   // the Mac's input source and emoji picker keys
+        wanted["k-tab"] = "s-emoji"
         XCTAssertEqual(swaps, wanted)
         XCTAssertEqual(SpecialKeysLayout.rows(functionKeys: true)[0].map(\.id), (1...6).map { "k-F\($0)" })
         XCTAssertEqual([SpecialKeysLayout.home.code, SpecialKeysLayout.end.code, SpecialKeysLayout.pageUp.code,
@@ -2055,7 +2057,7 @@ final class KeyInfoTests: XCTestCase {
         XCTAssertEqual(shown.count, 24)
         let more = nonGap(SpecialKeysLayout.rows(functionKeys: true)).map(\.id)
         XCTAssertEqual(sections[1].entries.map(\.id), more.filter { !shown.contains($0) })
-        XCTAssertEqual(sections[1].entries.count, 16)
+        XCTAssertEqual(sections[1].entries.count, 18)
         XCTAssertEqual(sections[0].entries.prefix(3).map(\.id), ["s-copy", "s-paste", "s-cut"])
         XCTAssertEqual(KeyInfo.horizontalSections[0].entries.map(\.id), MacKeysBar.keys.map { "k-" + $0.id })
     }
@@ -2076,7 +2078,8 @@ final class KeyInfoTests: XCTestCase {
         XCTAssertEqual(Set(lines.flatMap(\.ids)),
                        Set(sections.flatMap(\.entries).map(\.id) + ["click-left", "click-right", "click-scroll"]))
         XCTAssertEqual(lines.prefix(3).map(\.id), ["click-left", "click-right", "click-scroll"])
-        XCTAssertEqual(lines.count, 29, "3 buttons, 20 keys, the 4 arrows on one line, 4 navigation keys, F1-F12")
+        XCTAssertEqual(lines.count, 31,
+                       "3 buttons, 20 keys, the 4 arrows on one line, 4 navigation keys, Input, Emoji, F1-F12")
         XCTAssertEqual(KeyInfo.moreStart(sections, clicks: true), 24)
         for line in lines { XCTAssertFalse(line.text.isEmpty, line.id) }
         for line in KeyInfo.clickLines {

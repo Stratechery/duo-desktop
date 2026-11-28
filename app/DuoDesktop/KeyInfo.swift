@@ -68,6 +68,8 @@ enum KeyInfo {
         case "spotlight": "opens Spotlight search"
         case "close": "closes the window"
         case "quit": "quits the app"
+        case "input": "switches to the Mac's other keyboard (input source)"
+        case "emoji": "opens or closes the Mac's emoji and symbols picker"
         default: ""
         }
     }
@@ -141,6 +143,8 @@ enum KeyInfo {
             case "spotlight": return "Spotlight: search the Mac " + k
             case "close": return "Close this window " + k
             case "quit": return "Quit the app in front " + k
+            case "input": return "switch the Mac's keyboard " + k
+            case "emoji": return "emoji picker: open or close " + k
             default: return s.title + " " + k
             }
         case let .key(k):

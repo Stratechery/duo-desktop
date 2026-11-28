@@ -175,7 +175,7 @@ final class RemoteDesktopM4Tests: XCTestCase {
         let pcMore = SpecialKeysLayout.rows(functionKeys: true, windows: true)[2].map(\.id)
         XCTAssertEqual(Array(pcMore.prefix(2)), ["k-printscreen", "s-taskview"])
         let macMore = SpecialKeysLayout.rows(functionKeys: true)[2].map(\.id)
-        XCTAssertEqual(Array(macMore.prefix(2)), ["k-escape", "k-tab"])
+        XCTAssertEqual(Array(macMore.prefix(2)), ["s-input", "s-emoji"])
         XCTAssertEqual(SpecialKeysLayout.rows(functionKeys: false, windows: true)[1].last?.id, "s-quit")
         XCTAssertEqual(MacShortcut.spotlight.for(.windows).title, "Search")
         XCTAssertEqual(MacShortcut.spotlight.for(.mac).title, "Spotlight")

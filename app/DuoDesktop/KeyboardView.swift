@@ -107,7 +107,7 @@ struct SpecialKeysView: View {
     /// 16:10, "more" on: 3 rows of 10 narrower keys over the click column and the keys.
     private var sixteenTenMore: some View {
         let width = metrics.width(units: SpecialKeysLayout.units)
-        return rows(SixteenTenKeysLayout.rows(functionKeys: true),
+        return rows(SixteenTenKeysLayout.rows(functionKeys: true, windows: state.windows),
                     keyWidth: SixteenTenKeysLayout.moreKeyWidth(in: width), gap: SixteenTenKeysLayout.moreGap)
             .frame(width: width, alignment: .leading)
     }
