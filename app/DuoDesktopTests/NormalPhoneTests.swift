@@ -162,13 +162,13 @@ final class NormalPhoneViewMenuTests: XCTestCase {
         let j = SessionView.normalPhoneChoices(terminal: false, jetkvm: true)
         XCTAssertEqual(ViewMenuButton.items(choices: j, current: .centred), [
             .init(view: .centred, title: "Follow Pointer", symbol: "scope", checked: true),
-            .init(view: .jetkvm, title: "JetKVM", symbol: "mediastick", checked: false),
+            .init(view: .jetkvm, title: "KVM", symbol: "mediastick", checked: false),
         ])
         #endif
         #if DUO_TERMINAL && DUO_JETKVM
         let both = SessionView.normalPhoneChoices(terminal: true, jetkvm: true)
         let items = ViewMenuButton.items(choices: both, current: .jetkvm)
-        XCTAssertEqual(titles(items), ["Follow Pointer", "Terminal", "JetKVM"])
+        XCTAssertEqual(titles(items), ["Follow Pointer", "Terminal", "KVM"])
         XCTAssertEqual(items.filter(\.checked).map(\.view), [.jetkvm])
         #endif
         // Never Whole Screen in the menu; exactly one row checked whenever there is a menu.

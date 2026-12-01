@@ -164,10 +164,14 @@ struct ComputerSettingsScreen: View {
                 #endif
                 #if DUO_JETKVM
                 if entry.jetkvm == true {
-                    JetKVMSettingsSection(store: store, id: id)
+                    KVMTypeSection(store: store, id: id)
+                    switch entry.kvm {
+                    case .jetkvm: JetKVMSettingsSection(store: store, id: id)
+                    case .webConsole: WebConsoleSettingsSection(store: store, id: id)
+                    }
                     removeRow(.jetkvm)
                 } else {
-                    addRow(.jetkvm, footer: "A JetKVM plugged into this computer: its screen, keyboard and mouse, with nothing installed on the computer.")
+                    addRow(.jetkvm, footer: AddComputerSheet.footer(.jetkvm))
                 }
                 #endif
                 Section {
@@ -240,7 +244,7 @@ struct ComputerSettingsScreen: View {
         case .terminal:
             "“\(name)” stays in the list with its other ways in."
         case .jetkvm:
-            "“\(name)” stays in the list with its other ways in. The JetKVM password is deleted from this iPhone."
+            "“\(name)” stays in the list with its other ways in. The KVM’s saved password is deleted from this iPhone."
         }
     }
 
@@ -421,7 +425,7 @@ struct RemoveMacAlert: ViewModifier {
     /// it is typed each time). The All Devices / This iPhone Only sentence only when those are the buttons.
     static func pcMessage(_ e: MacEntry, asksWhere: Bool) -> String {
         var forgets = ["its trust in the PC’s certificate"]
-        if e.jetkvm == true { forgets.append("the JetKVM password") }
+        if e.jetkvm == true { forgets.append("the KVM’s password") }
         if e.hasTerminal { forgets.append("the Terminal’s trusted keys") }
         let list = forgets.count == 1 ? forgets[0]
             : forgets.dropLast().joined(separator: ", ") + " and " + forgets.last!

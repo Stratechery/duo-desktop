@@ -95,16 +95,16 @@ final class ComputersTests: XCTestCase {
         """#)
         let s = store()
         var expected: [(String, String)] = [("Lab Server", "Terminal"),
-                                            ("my-mac", "Screen Sharing · Terminal · JetKVM"),
+                                            ("my-mac", "Screen Sharing · Terminal · KVM"),
                                             ("plain-mac", "Screen Sharing"), // JetKVM switch on but no address
-                                            ("Side Mac", "JetKVM")]
+                                            ("Side Mac", "KVM")]
         // A build without a way in leaves it out of the line, and a computer with nothing this build shows out of
         // the list (its settings stay saved).
         if !WayIn.inThisBuild.contains(.terminal) {
             expected = expected.compactMap { $0.0 == "Lab Server" ? nil : ($0.0, $0.1.replacingOccurrences(of: " · Terminal", with: "")) }
         }
         if !WayIn.inThisBuild.contains(.jetkvm) {
-            expected = expected.compactMap { $0.0 == "Side Mac" ? nil : ($0.0, $0.1.replacingOccurrences(of: " · JetKVM", with: "")) }
+            expected = expected.compactMap { $0.0 == "Side Mac" ? nil : ($0.0, $0.1.replacingOccurrences(of: " · KVM", with: "")) }
         }
         XCTAssertEqual(s.computers.map(\.name), expected.map(\.0))
         XCTAssertEqual(s.computers.map { $0.waysInThisBuild.map(\.label).joined(separator: " · ") }, expected.map(\.1))

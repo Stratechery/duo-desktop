@@ -111,6 +111,15 @@ enum SimulatorSwitches {
         if args.contains("--add-terminal") { return .terminal }
         return nil
     }
+    /// `--console-trust-press`: the web console's certificate question presses its Trust button 2 s after it shows
+    /// (pictures of the page after trusting; a headless simulator cannot tap). It goes through the same pin as a tap.
+    static let consoleTrustPress = args.contains("--console-trust-press")
+    /// `--add-kvm-type TYPE` (`jetkvm`, `webConsole`): the Add sheet's KVM Type starts on that type.
+    static var addKVMType: KVMType? {
+        guard let i = args.firstIndex(of: "--add-kvm-type"), i + 1 < args.count else { return nil }
+        return KVMType(rawValue: args[i + 1])
+    }
+
     /// `--add-fields "Name|address|user|jetkvm address"` (or `--add-terminal "Name|address|user"`): made-up fields
     /// for the Add sheet's pictures.
     static var addFields: (name: String, address: String, user: String, kvmAddress: String)? {
@@ -335,6 +344,7 @@ enum SimulatorSwitches {
     static let pressRemove: WayIn? = nil
     @MainActor static var screenTour: ((SessionModel) -> Void)? { nil }
     static let addComputerWay: AddWay? = nil
+    static let addKVMType: KVMType? = nil
     static let addFields: (name: String, address: String, user: String, kvmAddress: String)? = nil
     static let addPress = false
     static let addWayOnSettings: AddWay? = nil

@@ -692,10 +692,17 @@ final class SessionModel {
     /// DUO_JETKVM).
     var jetkvmOffered: Bool {
         #if DUO_JETKVM
-        JetKVMSettings.offered(mac.flatMap { store.entry($0.id) })
+        JetKVMSettings.offered(mac.flatMap { store.entry($0.id) }) || webConsole != nil
         #else
         false
         #endif
+    }
+
+    /// This computer, when its KVM is a web console it can open: the view switch's KVM choice opens that console on
+    /// its own screen (ending this session), as "Open in KVM Instead" does.
+    var webConsole: MacEntry? {
+        guard let e = mac.flatMap({ store.entry($0.id) }), e.kvm == .webConsole, e.opens(.jetkvm) else { return nil }
+        return e
     }
 
     func storeView(_ v: SessionView) {

@@ -235,6 +235,45 @@ final class ListSyncTests: XCTestCase {
         XCTAssertEqual(b.store.entry(id)?.name, "Studio again", "B sees the newer edit")
     }
 
+    /// A hidden web console added again (same host and port, so the same computer): it comes back with the address and
+    /// kind just typed, not the hidden ones, and keeps its other ways in (review finding 3).
+    func testReAddHiddenWebConsoleKeepsTypedAddressAndKind() {
+        let cloud = PretendCloud(), a = phone("A"), b = phone("B")
+        var old = MacEntry(name: "Server")
+        old.screenSharing = false
+        old.terminal = true
+        old.set(.home, "server.local")
+        old.jetkvm = true
+        old.kvmType = .webConsole
+        old.kvmWebAddress = "https://console.invalid/old"
+        old.kvmWebKind = .builtIn
+        a.store.add(old)
+        cloud.sync(a, b)
+        let id = a.named("Server")!.id
+        tick(); a.store.remove(id, everywhere: false)
+        cloud.sync(a, b)
+        XCTAssertEqual(a.sync.hiddenCount, 1)
+
+        tick()
+        var typed = MacEntry(name: "Server again")
+        typed.screenSharing = false
+        typed.terminal = false
+        typed.jetkvm = true
+        typed.kvmType = .webConsole
+        typed.kvmWebAddress = "https://console.invalid/new"
+        typed.kvmWebKind = .tinyPilot
+        a.store.addNew(typed, startWith: .jetkvm)
+        cloud.sync(a, b)
+        let back = a.store.entries.first
+        XCTAssertEqual(a.store.entries.count, 1)
+        XCTAssertEqual(back?.syncID, id, "the same computer in iCloud")
+        XCTAssertEqual(back?.kvm, .webConsole)
+        XCTAssertEqual(back?.kvmWebAddress, "https://console.invalid/new", "the address just typed")
+        XCTAssertEqual(back?.kvmWebKind, .tinyPilot, "the kind just chosen")
+        XCTAssertEqual(back?.hasTerminal, true, "its other ways in came back with it")
+        XCTAssertEqual(b.store.entry(id)?.kvmWebAddress, "https://console.invalid/new", "B sees the new address")
+    }
+
     // MARK: Claim 3: secrets never leave
 
     /// The record is an allow-list (plan §A3): no password, private key or Keychain item can be in it, and nothing of

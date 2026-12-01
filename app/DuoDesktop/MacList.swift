@@ -50,7 +50,9 @@ enum WayIn: String, Codable, CaseIterable, Hashable, Identifiable {
         switch self {
         case .screenSharing: "Screen Sharing"
         case .terminal: "Terminal"
-        case .jetkvm: "JetKVM"
+        // The external view into the computer, whatever provides it. The raw value stays "jetkvm": it is in saved
+        // lists, synced records and saved views.
+        case .jetkvm: "KVM"
         }
     }
 
@@ -193,6 +195,14 @@ struct MacEntry: Identifiable, Hashable, Codable {
     /// The computer's id in iCloud when it differs from `id` (it joined a copy already there, plan §A9.1). Passwords,
     /// SSH pins and the hidden mark stay under `id`, so nothing in the Keychain moves.
     var syncID: String?
+    /// The KVM's type: JetKVM or a web console (a KVM whose view is its own web page). nil: a JetKVM, which is what every computer saved before types was, so their saved data needs no change. See `kvm`.
+    var kvmType: KVMType?
+    /// A web console KVM: its page's address (http or https, a port if needed), what it is (the list's words), and
+    /// whether a user name and password are saved (the yes/no only; both are in this iPhone's Keychain,
+    /// `WebConsoleSignIns`). The JetKVM keeps its own fields above, so switching type loses nothing.
+    var kvmWebAddress: String?
+    var kvmWebKind: WebConsoleKind?
+    var kvmWebSignIn: Bool?
     /// The JetKVM has a password (the yes/no only; the password is in this iPhone's Keychain). Synced, so another
     /// iPhone without that password shows JetKVM as needing setting up there. nil: not known (saved before sync).
     var jetkvmPassword: Bool?
@@ -274,8 +284,60 @@ struct MacEntry: Identifiable, Hashable, Codable {
     /// The session Remote Desktop asks for.
     var rdpScreen: RDPScreen { RDPScreen(size: rdpSize ?? .default, textSize: rdpTextSize ?? .default) }
     var hasTerminal: Bool { terminal ?? false }
-    /// The JetKVM switch is on and its address is set (what the view switch has always required).
-    var hasJetKVM: Bool { (jetkvm ?? false) && jetkvmHost != nil }
+    /// The KVM's type (nil read as JetKVM).
+    var kvm: KVMType { kvmType ?? .jetkvm }
+    /// The KVM is a JetKVM, switched on, with its address set (what the view switch has always required).
+    var hasJetKVM: Bool { (jetkvm ?? false) && kvm == .jetkvm && jetkvmHost != nil }
+    /// The KVM is on and has what its type needs to open (JetKVM: its address; web console: a page address).
+    var hasKVM: Bool {
+        guard jetkvm ?? false else { return false }
+        switch kvm {
+        case .jetkvm: return jetkvmHost != nil
+        case .webConsole: return kvmWebURL != nil
+        }
+    }
+    /// The web console's page, from the address as typed: no scheme is read as https (a management console's
+    /// usual page); only http and https, with a host. nil when blank or not a page address.
+    var kvmWebURL: URL? { Self.webConsoleURL(kvmWebAddress) }
+    /// The web console's origin (`WebConsoleOrigin.key`): this device's sign-in and certificate pin are used only there.
+    var kvmWebOrigin: String? { kvmWebURL.flatMap(WebConsoleOrigin.init)?.key }
+
+    static func webConsoleURL(_ typed: String?) -> URL? {
+        guard let raw = typed?.trimmingCharacters(in: .whitespaces), !raw.isEmpty, !raw.contains(" ") else { return nil }
+        let full = raw.contains("://") ? raw : "https://" + raw
+        guard let u = URL(string: full), let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = u.host(), !host.isEmpty, !webAddressHasSignIn(raw) else { return nil }
+        return u
+    }
+
+    /// The typed address carries a user name or password (`user:pass@host`). Such an address is never a web console's:
+    /// sign-ins live in this iPhone's Keychain only, never in the address (which is saved and synced).
+    static func webAddressHasSignIn(_ typed: String?) -> Bool {
+        guard let raw = typed?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return false }
+        let full = raw.contains("://") ? raw : "https://" + raw
+        guard let c = URLComponents(string: full) else { return raw.contains("@") }
+        return c.user != nil || c.password != nil
+    }
+
+    /// A web console address fit to keep or pass on: as it is, or without its user name and password, or nil when it
+    /// carries one and cannot be read as an address (so nothing of it is kept). For saved, imported and synced values.
+    static func webAddressWithoutSignIn(_ typed: String?) -> String? {
+        guard let typed, webAddressHasSignIn(typed) else { return typed }
+        let raw = typed.trimmingCharacters(in: .whitespaces)
+        let full = raw.contains("://") ? raw : "https://" + raw
+        guard var c = URLComponents(string: full) else { return nil }
+        c.user = nil
+        c.password = nil
+        return c.string
+    }
+
+    /// This entry with no user name or password in its web console address.
+    func withoutAddressSignIn() -> MacEntry {
+        guard Self.webAddressHasSignIn(kvmWebAddress) else { return self }
+        var e = self
+        e.kvmWebAddress = Self.webAddressWithoutSignIn(kvmWebAddress)
+        return e
+    }
 
     /// The ways in this computer has, in the list's column order.
     var waysIn: [WayIn] {
@@ -283,7 +345,7 @@ struct MacEntry: Identifiable, Hashable, Codable {
             switch $0 {
             case .screenSharing: hasScreenSharing || hasRemoteDesktop
             case .terminal: hasTerminal
-            case .jetkvm: hasJetKVM
+            case .jetkvm: hasKVM
             }
         }
     }
@@ -298,7 +360,8 @@ struct MacEntry: Identifiable, Hashable, Codable {
 
     /// The list icon for a way in on this computer: the same for every computer, Remote Desktop included. The system
     /// shows in its own mark.
-    func symbol(_ way: WayIn) -> String { way.symbol }
+    /// A KVM shows its type's symbol (a web console is not an HDMI stick).
+    func symbol(_ way: WayIn) -> String { way == .jetkvm && (jetkvm ?? false) ? kvm.symbol : way.symbol }
 
     /// Whether this build can open the computer in `way` (it has that way in, and the build has its code).
     func opens(_ way: WayIn) -> Bool { waysInThisBuild.contains(way) }
@@ -419,15 +482,19 @@ final class MacStore {
     var computers: [MacEntry] { entries.filter { !$0.waysInThisBuild.isEmpty } }
     private let url: URL
     private let defaults: UserDefaults
+    /// This device's web console certificate pins (`WebConsolePins`): its Keychain (tests pass their own).
+    let pins: WebConsolePinKeeping
     /// What happened at load, for the log ("loaded 4", "carried over 4").
     private(set) var loadNote = ""
 
-    init(url: URL, defaults: UserDefaults, knownHosts: KnownHosts) {
+    init(url: URL, defaults: UserDefaults, knownHosts: KnownHosts,
+         pins: WebConsolePinKeeping = WebConsolePinKeychain.shared) {
         self.url = url
         self.defaults = defaults
+        self.pins = pins
         if let data = try? Data(contentsOf: url), let list = try? JSONDecoder().decode([MacEntry].self, from: data) {
             // Every entry in today's shape, saved back at once when anything was carried over.
-            entries = list.map { $0.carriedOver() }
+            entries = list.map { $0.carriedOver().withoutAddressSignIn() }
             let carried = zip(list, entries).filter { $0 != $1 }.count
             loadNote = "loaded \(list.count) entries" + (carried > 0 ? ", carried over \(carried)" : "")
             if carried > 0 { save() }
@@ -437,7 +504,15 @@ final class MacStore {
             entries = Self.starting.map { $0.carriedOver() }
             loadNote = "no stored list: \(entries.count) Macs"
         }
+        // Builds before origins were kept: pins move from UserDefaults to the Keychain, and a saved web console
+        // sign-in is bound to the computer's address, each once.
+        WebConsolePins.migrate(entries, from: defaults, into: pins)
+        if !defaults.bool(forKey: Self.signInsBoundKey) {
+            for e in entries where e.kvmWebOrigin != nil { WebConsoleSignIns.shared.adopt(e.id, origin: e.kvmWebOrigin) }
+            defaults.set(true, forKey: Self.signInsBoundKey)
+        }
     }
+    static let signInsBoundKey = "kvmWebSignInsBoundToOrigin"
 
     func entry(_ id: String) -> MacEntry? { entries.first { $0.id == id } }
 
@@ -457,7 +532,7 @@ final class MacStore {
     func entry(withKey key: String) -> MacEntry? { macs.first { $0.key != nil && $0.key == key } }
 
     func add(_ e: MacEntry) {
-        var e = e.carriedOver()
+        var e = e.carriedOver().withoutAddressSignIn()
         e.editedAt = now()
         entries.append(e)
         save()
@@ -512,9 +587,18 @@ final class MacStore {
             e.terminalSystem = t.terminalSystem ?? h.terminalSystem
             e.unameSystem = t.unameSystem ?? h.unameSystem
         case .jetkvm:
+            // The KVM type just chosen, with the fields just typed for it; the other type's fields stay as hidden.
             e.jetkvm = true
-            e.jetkvmAddress = t.jetkvmAddress
-            e.jetkvmPassword = t.jetkvmPassword
+            e.kvmType = t.kvmType ?? (h.kvmType == nil ? nil : .jetkvm)
+            switch t.kvm {
+            case .jetkvm:
+                e.jetkvmAddress = t.jetkvmAddress
+                e.jetkvmPassword = t.jetkvmPassword
+            case .webConsole:
+                e.kvmWebAddress = t.kvmWebAddress
+                e.kvmWebKind = t.kvmWebKind
+                e.kvmWebSignIn = t.kvmWebSignIn
+            }
         }
         e.kind = e.hasScreenSharing ? nil : .terminal
         return e
@@ -524,6 +608,7 @@ final class MacStore {
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
         var e = entries[i]
         change(&e)
+        e = e.withoutAddressSignIn()
         // Older builds read only `kind`: keep it saying whether Glass Act is there.
         e.kind = e.hasScreenSharing ? nil : .terminal
         guard e != entries[i] else { return }
@@ -559,6 +644,8 @@ final class MacStore {
         AutoUnlockFailures.set(e.id, failed: false, in: defaults)
         rdpPasswords.delete(pcID: e.id)
         secrets.deleteJetKVMPassword(e.id)
+        secrets.deleteWebConsoleSignIn(e.id)
+        pins.set(nil, origin: nil, id: e.id)
         #if DUO_JETKVM
         JetKVMSettings.macRemoved(e.id)
         #endif
@@ -582,7 +669,11 @@ final class MacStore {
             AutoUnlockFailures.set(id, failed: false, in: defaults)
         }
         if old.hasRemoteDesktop && !e.hasRemoteDesktop { rdpPasswords.delete(pcID: id) }
-        if (old.jetkvm ?? false) && !(e.jetkvm ?? false) { secrets.deleteJetKVMPassword(id) }
+        if (old.jetkvm ?? false) && !(e.jetkvm ?? false) {
+            secrets.deleteJetKVMPassword(id)
+            secrets.deleteWebConsoleSignIn(id)
+            pins.set(nil, origin: nil, id: id)
+        }
         entries[i] = e
         save()
     }
@@ -633,6 +724,8 @@ final class MacStore {
             rdpPasswords.delete(pcID: id)
         case .jetkvm:
             secrets.deleteJetKVMPassword(id)
+            secrets.deleteWebConsoleSignIn(id)
+            pins.set(nil, origin: nil, id: id)
             #if DUO_JETKVM
             JetKVMSettings.macRemoved(id)
             #endif

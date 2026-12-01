@@ -38,7 +38,7 @@ final class TouchIDClarityTests: XCTestCase {
         XCTAssertEqual(AutoUnlockRules.blocker(appLockOn: false, deviceCanAuthenticate: true), .appLockOff)
         XCTAssertNil(AutoUnlockRules.blocker(appLockOn: true, deviceCanAuthenticate: true))
         XCTAssertTrue(AutoUnlockRules.footer.hasPrefix("Needs \(UnlockMethod.current.settingName)"))
-        XCTAssertTrue(AutoUnlockRules.securityFooter.contains("Terminal and JetKVM wait for it after 5 minutes away"))
+        XCTAssertTrue(AutoUnlockRules.securityFooter.contains("Terminal and KVM wait for it after 5 minutes away"))
     }
 
     /// Claim: turning Require Touch ID off warns only when a Mac uses Unlock Automatically, names those Macs, and

@@ -24,8 +24,8 @@ final class TopBarOneScreenSecondLineTests: XCTestCase {
         XCTAssertEqual(SessionTopRow.shownLine(view: .terminal, screen: "Main"), "Terminal")
         #endif
         #if DUO_JETKVM
-        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: nil), "JetKVM")
-        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: "Main"), "JetKVM")
+        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: nil), "KVM")
+        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: "Main"), "KVM")
         #endif
         // The words are the app's own: the list's name for the way in.
         XCTAssertEqual(SessionTopRow.shownLine(view: .regular, screen: nil), WayIn.screenSharing.label)
@@ -117,7 +117,7 @@ final class TopBarOneScreenSecondLineTests: XCTestCase {
             XCTAssertFalse(text.contains("Mac"), text)
         }
         XCTAssertEqual(RemoveMacAlert.message(Self.pc(jetkvm: true, terminal: true), asksWhere: false),
-                       "This iPhone forgets its trust in the PC’s certificate, the JetKVM password and the Terminal’s trusted keys. The PC is not changed.")
+                       "This iPhone forgets its trust in the PC’s certificate, the KVM’s password and the Terminal’s trusted keys. The PC is not changed.")
         // A Mac's message is unchanged.
         XCTAssertEqual(RemoveMacAlert.message(MacEntry(name: "Mac").carriedOver(), asksWhere: false),
                        "Its key and settings are deleted from this iPhone. The Mac is not changed.")

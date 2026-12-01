@@ -249,7 +249,7 @@ enum ListWords {
         var ways = ["a Mac running Glass Act Host for Duo Desktop"]
         if WayIn.inThisBuild.contains(.terminal) { ways.append("a computer you reach over SSH") }
         if RDPScreen.inThisBuild { ways.append("a Windows PC with Remote Desktop") }
-        if WayIn.inThisBuild.contains(.jetkvm) { ways.append("a computer with a JetKVM") }
+        if WayIn.inThisBuild.contains(.jetkvm) { ways.append("a computer with a KVM") }
         let list = ways.count > 1 ? ways.dropLast().joined(separator: ", ") + ", or " + ways.last! : ways[0]
         return "Add \(list)."
     }
@@ -653,6 +653,11 @@ struct SessionScreen: View {
                 .modifier(SessionTopRow(model: model, title: model.mac?.name ?? "Mac", notice: model.hostNotice,
                                         hidden: wide,
                                         view: Binding(get: { view }, set: { new in
+                                            // A web console KVM opens on its own screen, not in this one.
+                                            if new.isJetKVM, let e = model.webConsole {
+                                                ComputerNav.shared.open(e, in: .jetkvm)
+                                                return
+                                            }
                                             view = new
                                             model.openView = new
                                             model.storeView(new)
@@ -895,7 +900,7 @@ struct SessionTopRow: ViewModifier {
         if view == .terminal { return "Terminal" }
         #endif
         #if DUO_JETKVM
-        if view == .jetkvm { return "JetKVM" }
+        if view == .jetkvm { return "KVM" }
         #endif
         if let screen, !screen.isEmpty { return screen }
         return WayIn.screenSharing.label
@@ -1443,7 +1448,7 @@ enum SessionView: String, CaseIterable, Identifiable {
         case .terminal: "Terminal"
         #endif
         #if DUO_JETKVM
-        case .jetkvm: "JetKVM"
+        case .jetkvm: "KVM"
         #endif
         }
     }

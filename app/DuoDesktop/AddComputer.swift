@@ -78,6 +78,11 @@ struct AddComputerSheet: View {
     // JetKVM.
     @State private var kvmAddress: String
     @State private var kvmPassword = ""
+    @State private var kvmType: KVMType
+    @State private var webAddress: String
+    @State private var webKind: WebConsoleKind
+    @State private var webUser = ""
+    @State private var webPassword = ""
     // Remote Desktop (a Windows PC): Address, Port, User Name; the name is the sheet's own.
     @State private var pc: RDPForm
 
@@ -115,6 +120,14 @@ struct AddComputerSheet: View {
         _opens = State(initialValue: c?.terminalOpens ?? .tmux)
         _kvmAddress = State(initialValue: fields?.kvmAddress ?? e?.jetkvmAddress ?? "")
         _kvmPassword = State(initialValue: SimulatorSwitches.addKVMPasswordFromFile ?? "")
+        _kvmType = State(initialValue: SimulatorSwitches.addKVMType ?? e?.kvm ?? .jetkvm)
+        _webAddress = State(initialValue: fields?.kvmAddress ?? e?.kvmWebAddress ?? "")
+        _webKind = State(initialValue: e?.kvmWebKind ?? .builtIn)
+        // Pictures only (simulator switches, nil on a device): a made-up web console sign-in from `--add-fields`'
+        // user and `--add-kvm-password-file`, saved by Add exactly as typed ones.
+        _webUser = State(initialValue: SimulatorSwitches.addKVMType == .webConsole ? fields?.user ?? "" : "")
+        _webPassword = State(initialValue: SimulatorSwitches.addKVMType == .webConsole
+                             ? SimulatorSwitches.addKVMPasswordFromFile ?? "" : "")
         // Remote Desktop added later starts from the computer's address and its last Remote Desktop fields.
         var pc = e.map(RDPForm.init) ?? RDPForm()
         if let fields { pc.address = fields.address; pc.user = fields.user }
@@ -291,7 +304,7 @@ struct AddComputerSheet: View {
         case .screenSharing: "Screen Sharing: a Mac running Glass Act Host for Duo Desktop."
         case .remoteDesktop: "Remote Desktop: a Windows PC with Remote Desktop turned on."
         case .terminal: "Terminal: any computer you reach over SSH."
-        case .jetkvm: "JetKVM: any computer with a JetKVM plugged in, even with nothing installed on it."
+        case .jetkvm: "KVM: an outside view into any computer, even with nothing installed on it: a JetKVM, a TinyPilot or a board’s built-in console."
         }
     }
 
@@ -699,7 +712,29 @@ struct AddComputerSheet: View {
 
     // MARK: JetKVM
 
+    /// The KVM's fields: its type (a segmented control: two closely related, exclusive choices that change the fields
+    /// below, HIG Segmented controls), then that type's fields.
     @ViewBuilder private var jetkvmFields: some View {
+        #if DUO_JETKVM
+        Section {
+            Picker("Type", selection: $kvmType) {
+                ForEach(KVMType.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(added != nil)
+            .accessibilityIdentifier("addKVMType")
+        } header: {
+            Text("KVM Type")
+        }
+        if kvmType == .webConsole {
+            WebConsoleFields(address: $webAddress, kind: $webKind, user: $webUser, password: $webPassword, prefix: "add")
+        } else {
+            jetkvmOwnFields
+        }
+        #endif
+    }
+
+    @ViewBuilder private var jetkvmOwnFields: some View {
         #if DUO_JETKVM
         Section {
             LabeledContent("Address") {
@@ -723,8 +758,45 @@ struct AddComputerSheet: View {
         #endif
     }
 
+    /// A web console: saved and closed, nothing contacted here (the list's light shows whether its page answers).
+    private func saveWebConsole() {
+        let t = { (s: String) in s.trimmingCharacters(in: .whitespaces) }
+        if existingID == nil, t(name).isEmpty { problem = "Type a name."; return }
+        if let p = WebConsoleFields.problem(webAddress) { problem = p; return }
+        problem = nil
+        let apply = { (x: inout MacEntry) in
+            x.jetkvm = true
+            x.kvmType = .webConsole
+            x.kvmWebAddress = t(webAddress)
+            x.kvmWebKind = webKind
+        }
+        let id: String
+        if let e = existing {
+            let rename = existingID == nil ? t(name) : nil
+            store.update(e.id) { x in
+                if let rename { x.name = rename }
+                apply(&x)
+            }
+            id = e.id
+        } else {
+            var e = MacEntry(name: t(name))
+            e.screenSharing = false
+            e.terminal = false
+            apply(&e)
+            store.addNew(e, startWith: .jetkvm)
+            id = e.id
+        }
+        let s = WebConsoleSignIn(user: t(webUser), password: webPassword)
+        // Saved for the address just typed: the person associates it with that console here.
+        WebConsoleSignIns.shared.set(s, id: id, origin: store.entry(id)?.kvmWebOrigin)
+        store.update(id) { $0.kvmWebSignIn = !(s.user.isEmpty && s.password.isEmpty) }
+        webPassword = ""
+        dismiss()
+    }
+
     private func saveJetKVM() {
         #if DUO_JETKVM
+        if kvmType == .webConsole { saveWebConsole(); return }
         let t = { (s: String) in s.trimmingCharacters(in: .whitespaces) }
         if existingID == nil, t(name).isEmpty { problem = "Type a name."; return }
         if t(kvmAddress).isEmpty { problem = "Type the JetKVM’s address."; return }
@@ -736,6 +808,7 @@ struct AddComputerSheet: View {
             store.update(e.id) { x in
                 if let rename { x.name = rename }
                 x.jetkvm = true
+                x.kvmType = x.kvmType == nil ? nil : .jetkvm
                 x.jetkvmAddress = t(kvmAddress)
             }
             id = e.id

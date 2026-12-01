@@ -19,7 +19,7 @@ final class TopBarSecondLineTests: XCTestCase {
         XCTAssertEqual(SessionTopRow.shownLine(view: .terminal, screen: "JetKVM v1"), "Terminal")
         #endif
         #if DUO_JETKVM
-        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: "JetKVM v1"), "JetKVM")
+        XCTAssertEqual(SessionTopRow.shownLine(view: .jetkvm, screen: "JetKVM v1"), "KVM")
         #endif
     }
 
@@ -44,7 +44,7 @@ final class TopBarSecondLineTests: XCTestCase {
         #endif
         #if DUO_JETKVM
         bar.state.view = .jetkvm
-        try await Self.expect(item, "JetKVM", "JetKVM view")
+        try await Self.expect(item, "KVM", "JetKVM view")
         #endif
         bar.state.view = .regular
 

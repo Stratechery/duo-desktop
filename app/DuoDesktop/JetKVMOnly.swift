@@ -289,7 +289,7 @@ struct JetKVMTopBar: ViewModifier {
     func body(content: Content) -> some View {
         // One bar for the Duo and a normal iPhone; only the views control differs.
         content
-            .modifier(DuoTitleBar(title: entry.name, subtitle: "JetKVM", hidden: hidden, behind: Self.behind, back: back) { EmptyView() })
+            .modifier(DuoTitleBar(title: entry.name, subtitle: "KVM", hidden: hidden, behind: Self.behind, back: back) { EmptyView() })
             .toolbar {
                 if WayViewSwitch.shows(views.entry) { TopBarViewsItem { views } }
                 TopBarStandIn(width: SimulatorSwitches.topBarReserve ?? 0)

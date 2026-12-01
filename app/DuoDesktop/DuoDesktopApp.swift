@@ -135,6 +135,9 @@ struct RootView: View {
             #else
             EmptyView()
             #endif
+        case .jetkvm? where e.kvm == .webConsole:
+            WebConsoleScreen(entry: e, store: list.store) { ComputerNav.shared.close() }
+                .id(e.id)
         case .jetkvm?:
             #if DUO_JETKVM
             JetKVMOnlyScreen(entry: e, store: list.store) { ComputerNav.shared.close() }

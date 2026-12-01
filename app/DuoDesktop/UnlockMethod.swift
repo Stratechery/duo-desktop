@@ -144,7 +144,7 @@ enum UnlockMethod: String, CaseIterable, Sendable {
     var inSentence: String { self == .passcode ? "your passcode" : name }
 
     var securityFooter: String {
-        "Asks for \(inSentence) when Duo Desktop opens and after 5 minutes away. Unlock Automatically and the saved Mac passwords need it, and Terminal and JetKVM wait for it after 5 minutes away."
+        "Asks for \(inSentence) when Duo Desktop opens and after 5 minutes away. Unlock Automatically and the saved Mac passwords need it, and Terminal and KVM wait for it after 5 minutes away."
     }
 
     var autoUnlockFooter: String {

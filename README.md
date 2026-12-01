@@ -33,7 +33,7 @@ Install the Host on a Mac once (see [Installing](#installing)) and that Mac is a
 | **Screen Sharing** | The Mac's screen, fast and sharp, with control and copy and paste. Every monitor of a Mac with several | A Mac | **Glass Act Host**, a small free program (see [Installing](#installing)) |
 | **Remote Desktop** | The PC's screen, through Windows' own Remote Desktop | A Windows PC | Remote Desktop turned on in Windows (Pro, Enterprise or Education). Nothing to install on the PC |
 | **Terminal** | A command line | Anything with an SSH server: a Mac, Linux, a Windows PC (PowerShell) | An SSH server (on a Mac: Remote Login) |
-| **JetKVM** | The screen, keyboard and mouse through a [JetKVM](https://jetkvm.com) box plugged into the computer's HDMI and USB | Any computer at all. It works before the system starts, in the BIOS, and when the system is stuck | A JetKVM box on your network |
+| **KVM** | The screen, keyboard and mouse through a KVM: a [JetKVM](https://jetkvm.com) box plugged into the computer's HDMI and USB, a TinyPilot or similar, or the computer's own built-in management console (see [KVM types](#kvm-any-computer)) | Any computer at all. It works before the system starts, in the BIOS, and when the system is stuck | A JetKVM box, a TinyPilot or similar, or a built-in console, on your network |
 
 **In the code:** Screen Sharing is always built. Remote Desktop, Terminal, JetKVM and iCloud list sync are each turned on by a **build switch** when you make the Xcode project (see [Building](#building)). A plain build has none of their code. The ready-made test build the owner uses has all four switched on.
 
@@ -52,7 +52,9 @@ Install the Host on a Mac once (see [Installing](#installing)) and that Mac is a
 > - **You use it at your own risk.** It controls real computers: it clicks, types and can type passwords. It can take over a computer's session: signing in with Remote Desktop disconnects whoever is using that PC.
 > - The licence says it in its own words: *"THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT."* Read the whole [LICENSE](LICENSE).
 
-The code here is **build 0.1 (96)**. Read [Known issues](#known-issues) before you start.
+The code here is **build 0.1 (97)**. Read [Known issues](#known-issues) before you start.
+
+**New in build 97: KVM, not just JetKVM.** The JetKVM way in is now called **KVM**, and a KVM has a type: a JetKVM as before, or a **web console**: a computer's built-in management console, a TinyPilot or a similar KVM whose view is its own web page. A web console opens full screen with its own certificate trusted one at a time, its saved sign-in, and pinch to zoom. See [KVM (any computer)](#kvm-any-computer).
 
 **New in build 96: a way out of a stuck keyboard on a Mac.** The Mac "…" page has Input (Control-Space, which switches the Mac to its other input source) and Emoji (Control-Command-Space, the emoji and symbols picker) in esc's and tab's places. A PC keeps esc and tab.
 
@@ -66,7 +68,7 @@ Contents:
 2. [Screen Sharing (a Mac)](#screen-sharing-a-mac)
 3. [Remote Desktop (a Windows PC)](#remote-desktop-a-windows-pc)
 4. [Terminal (Mac, Linux, PC)](#terminal-mac-linux-pc)
-5. [JetKVM (any computer)](#jetkvm-any-computer)
+5. [KVM (any computer)](#kvm-any-computer)
 6. [Holding the phone: upright, sideways, folded](#holding-the-phone-upright-sideways-folded)
 7. [The outside screen](#the-outside-screen)
 8. [More than one screen (a Mac)](#more-than-one-screen-a-mac)
@@ -94,7 +96,7 @@ Contents:
 - A **light** at the start: green, ready; yellow, it answers but needs something from you (a sign-in or an approval); red, not answering; gray, still being checked.
 - The computer's **name**. Tap it to open the computer its usual way (**Opens In**, chosen on its ⓘ page).
 - Its **system** as a gray word: **macOS**, **Windows** or **Linux**.
-- Three **way-in icons**, the same on every row: **Screen Sharing** (or Remote Desktop, for a PC), **Terminal** and **JetKVM** (a small HDMI stick). Tap an icon to open the computer that way. A gray icon is a way in that is not set up yet; tapping it adds it. A red badge means that way is set up but not answering.
+- Three **way-in icons**, the same on every row: **Screen Sharing** (or Remote Desktop, for a PC), **Terminal** and **KVM** (a small HDMI stick for a JetKVM, a screen on a network line for a web console). Tap an icon to open the computer that way. A gray icon is a way in that is not set up yet; tapping it adds it. A red badge means that way is set up but not answering.
 - **ⓘ**: the computer's settings.
 
 Below the computers: **Security** (the app lock), **iCloud** (list sync, in builds that have it), **Trackpad** (left or right), **Keyboard Shortcuts**, **Keyboard Haptics**, and last **This iPhone** (this phone's key).
@@ -204,7 +206,7 @@ If a sign-in fails, the screen says what is wrong (for example a wrong user name
 
 ---
 
-## JetKVM (any computer)
+## KVM (any computer)
 
 | | |
 |---|---|
@@ -221,6 +223,27 @@ If a sign-in fails, the screen says what is wrong (for example a wrong user name
 - Turning the phone keeps the session: it does not reconnect.
 
 **Limits.** The connection is sometimes unreliable (see [Known issues](#known-issues)). The JetKVM's own login is plain `http://`: reach it only over your home network or Tailscale.
+
+**KVM types.** The way in is called **KVM**, and a computer's KVM has a **Type**, chosen in Add Computer (**KVM Type**) or on the computer's ⓘ page:
+
+| Type | What it is | What it needs |
+|---|---|---|
+| **JetKVM** | A [JetKVM](https://jetkvm.com) box, as described above | The box's address and password |
+| **Web console**, kind **Built-in console** | A computer's own management console (a server board's BMC, for example), opened as its web page | The console's address; a user name and password if it asks |
+| **Web console**, kind **TinyPilot** or **Other** | A TinyPilot, a PiKVM or a similar KVM whose view is its own web page | The KVM's address; a user name and password if it asks |
+
+A computer saved before types is a JetKVM, unchanged. Changing the type keeps both types' fields.
+
+**How a web console behaves.**
+
+- The page opens full screen in the system's web view, with Back and Reload. With no `https://` or `http://` typed, `https://` is assumed; add `:port` if it needs one. Nothing is kept between visits (no cookies).
+- **Its own certificate.** A console with a self-signed certificate stops at **Trust This Console's Certificate?** with the certificate's fingerprint. **Trust This Certificate** trusts that one certificate, for that computer, on this iPhone only; later visits open without asking. A different certificate later shows **Certificate Changed** and asks again. Nothing else is ever accepted.
+- **Signing in.** A console that asks for a password the browser way (Basic or Digest) gets the saved user name and password. For a sign-in form on the page, the **Sign In** menu has **Copy User Name** and **Copy Password** (the copy stays on this iPhone and is cleared after a minute).
+- **Fit.** The page is laid out as on a computer and fitted to the screen's width. Pinch to zoom, drag to move around, and **Fit** to go back to the whole width.
+- It stays on the address that was typed: a page that sends it to another address is stopped and shown, not followed.
+- The user name and password are kept in this iPhone's Keychain only. An address with a user name or password in it (`user:pass@…`) is not accepted.
+- The app lock covers it as it covers the JetKVM view.
+
 
 ---
 
@@ -366,7 +389,7 @@ One code base, several versions. You choose when you make the Xcode project, by 
 Switches combine. Everything at once: `DUO_TERMINAL=YES DUO_JETKVM=YES DUO_RDP=YES DUO_SYNC=YES xcodegen generate`.
 
 - **Remote Desktop** builds FreeRDP and OpenSSL from pinned versions (`app/scripts/build-freerdp.sh`); this needs CMake on the Mac.
-- **List sync** uses the iCloud container `iCloud.<your bundle id>`. Your App ID needs iCloud (CloudKit) with that container, and the container needs a record type `Computer` with four fields of type **Encrypted Bytes**: `payload`, `remoteDesktop`, `terminalSystem` and `unameSystem`, deployed to Production in the CloudKit Console. Until then the app says iCloud is not ready and keeps the list on the phone. If one of the four fields is missing, every save fails without a message until that field is added.
+- **List sync** uses the iCloud container `iCloud.<your bundle id>`. Your App ID needs iCloud (CloudKit) with that container, and the container needs a record type `Computer` with five fields of type **Encrypted Bytes**: `payload`, `remoteDesktop`, `terminalSystem`, `unameSystem` and `kvm` (new in build 97; used only by a computer whose KVM type has been chosen), deployed to Production in the CloudKit Console. Until then the app says iCloud is not ready and keeps the list on the phone. If a field is missing, every save that uses it fails without a message until that field is added.
 - One more switch, `DUO_VNC` (Basic Screen Sharing for Macs without the Host), is **not finished**. It compiles; do not use it.
 
 `app/scripts/test.sh --switches-only` compiles the plain version and one version per switch; without `--switches-only` it then runs the unit tests. It fails if any version does not compile.

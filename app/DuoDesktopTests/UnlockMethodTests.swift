@@ -38,7 +38,7 @@ final class UnlockMethodTests: XCTestCase {
         XCTAssertEqual(UnlockMethod.touchID.autoUnlockFooter,
                        "Needs Require Touch ID, which locks Duo Desktop itself. One Touch ID then unlocks every Mac. When this Mac is locked, Duo Desktop types its password for you; the password stays in this iPhone’s Keychain.")
         XCTAssertEqual(UnlockMethod.touchID.securityFooter,
-                       "Asks for Touch ID when Duo Desktop opens and after 5 minutes away. Unlock Automatically and the saved Mac passwords need it, and Terminal and JetKVM wait for it after 5 minutes away.")
+                       "Asks for Touch ID when Duo Desktop opens and after 5 minutes away. Unlock Automatically and the saved Mac passwords need it, and Terminal and KVM wait for it after 5 minutes away.")
         XCTAssertEqual(UnlockMethod.faceID.securityFooter.prefix(22), "Asks for Face ID when ")
         XCTAssertTrue(UnlockMethod.passcode.securityFooter.hasPrefix("Asks for your passcode when"))
         XCTAssertTrue(UnlockMethod.passcode.autoUnlockFooter.contains("Entering your passcode once then unlocks"))

@@ -36,6 +36,8 @@ final class ComputerReach {
         case .terminal:
             guard let host = e.address(.tailscale) ?? e.address(.home) else { return nil }
             return (host, e.sshPortValue)
+        case .jetkvm where e.kvm == .webConsole:
+            return e.kvmWebTarget
         case .jetkvm:
             guard let host = e.jetkvmHost else { return nil }
             let https = e.jetkvmAddress?.lowercased().hasPrefix("https://") == true
@@ -151,7 +153,12 @@ enum WayLook: Equatable {
     @MainActor static func of(_ entry: MacEntry, _ way: WayIn, mac: MacList.Reach?, reach: ComputerReach,
                               secrets: DeviceSecretKeeping = DeviceSecrets.shared) -> WayLook {
         guard entry.opens(way) else { return .notSetUp }
-        if way == .jetkvm, entry.jetkvmPassword == true, !secrets.hasJetKVMPassword(entry.id) { return .needsSetUpHere }
+        if way == .jetkvm, entry.kvm == .jetkvm, entry.jetkvmPassword == true, !secrets.hasJetKVMPassword(entry.id) {
+            return .needsSetUpHere
+        }
+        if way == .jetkvm, entry.kvm == .webConsole, entry.kvmWebSignIn == true, !secrets.hasWebConsoleSignIn(entry.id) {
+            return .needsSetUpHere
+        }
         switch way {
         case .screenSharing where entry.hasRemoteDesktop:
             return reach.state(entry.id, way) == .notReachable ? .notAnswering(notAnsweringWords) : .setUp

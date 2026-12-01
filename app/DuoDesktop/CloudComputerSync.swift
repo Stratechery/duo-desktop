@@ -23,6 +23,9 @@ final class CloudComputerSync: CKSyncEngineDelegate {
     static let terminalSystemField = "terminalSystem"
     /// What the computer answered to `uname -s` (`MacEntry.unameSystem`), in a field of its own the same way.
     static let unameSystemField = "unameSystem"
+    /// The KVM's type and web console fields (`SyncedKVM`), JSON, written only once a KVM type has been chosen, so
+    /// records of today's JetKVMs keep today's fields (a new field needs the production schema deployed first).
+    static let kvmField = "kvm"
 
     static let shared = CloudComputerSync(core: .shared)
 
@@ -266,7 +269,8 @@ final class CloudComputerSync: CKSyncEngineDelegate {
         decode([payloadField: r.encryptedValues[payloadField] as? Data,
                 remoteDesktopField: r.encryptedValues[remoteDesktopField] as? Data,
                 terminalSystemField: r.encryptedValues[terminalSystemField] as? Data,
-                unameSystemField: r.encryptedValues[unameSystemField] as? Data])
+                unameSystemField: r.encryptedValues[unameSystemField] as? Data,
+                kvmField: r.encryptedValues[kvmField] as? Data])
     }
 
     /// The record's encrypted fields for `c`: `payload` without the Remote Desktop fields, and those on their own
@@ -276,11 +280,13 @@ final class CloudComputerSync: CKSyncEngineDelegate {
         p.computer?.remoteDesktop = nil
         p.computer?.terminalSystem = nil
         p.computer?.unameSystem = nil
+        p.computer?.kvm = nil
         guard let payload = try? JSONEncoder().encode(p) else { return nil }
         var out = [payloadField: payload]
         if let rd = c.computer?.remoteDesktop, let data = try? JSONEncoder().encode(rd) { out[remoteDesktopField] = data }
         if let ts = c.computer?.terminalSystem { out[terminalSystemField] = Data(ts.utf8) }
         if let us = c.computer?.unameSystem { out[unameSystemField] = Data(us.utf8) }
+        if let k = c.computer?.kvm, let data = try? JSONEncoder().encode(k) { out[kvmField] = data }
         return out
     }
 
@@ -294,6 +300,7 @@ final class CloudComputerSync: CKSyncEngineDelegate {
         }
         if let ts = fields[terminalSystemField] ?? nil { c.computer?.terminalSystem = String(decoding: ts, as: UTF8.self) }
         if let us = fields[unameSystemField] ?? nil { c.computer?.unameSystem = String(decoding: us, as: UTF8.self) }
+        if let k = fields[kvmField] ?? nil { c.computer?.kvm = try? JSONDecoder().decode(SyncedKVM.self, from: k) }
         return c
     }
 

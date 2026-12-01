@@ -47,6 +47,10 @@ struct SyncedComputer: Codable, Equatable {
     /// build, which saves only `payload`, leaves it as it was in iCloud. nil: not known (a record an older build made):
     /// this iPhone's own values stay.
     var remoteDesktop: SyncedRemoteDesktop?
+    /// The KVM's type and its web console fields. Never in `payload`: its own record field, as
+    /// Remote Desktop's. nil for a computer whose KVM type was never chosen (every JetKVM saved before types), so
+    /// those records keep exactly today's fields; nil from iCloud keeps this iPhone's own values.
+    var kvm: SyncedKVM?
 
     init(_ e: MacEntry) {
         name = e.name
@@ -68,6 +72,7 @@ struct SyncedComputer: Codable, Equatable {
         opensIn = e.opensIn?.rawValue
         layout = e.layout
         remoteDesktop = SyncedRemoteDesktop(e)
+        kvm = SyncedKVM(e)
     }
 
     /// Writes these fields into `e`, keeping its own (id, last used, last address, view, Unlock Automatically).
@@ -92,6 +97,7 @@ struct SyncedComputer: Codable, Equatable {
         e.opensIn = opensIn.flatMap(WayIn.init(rawValue:))
         e.layout = layout
         remoteDesktop?.apply(to: &e)
+        kvm?.apply(to: &e)
         e.kind = screenSharing ? nil : .terminal
         if !screenSharing {
             e.lastAddress = nil
@@ -162,6 +168,7 @@ enum ComputerIdentity {
         if a.screenSharing && b.screenSharing && a.port == b.port && shared { return true }
         if a.terminal && b.terminal && (a.sshPort ?? 22) == (b.sshPort ?? 22) && shared { return true }
         if a.jetkvm && b.jetkvm, let ja = jetkvmHost(a), ja == jetkvmHost(b) { return true }
+        if a.jetkvm && b.jetkvm, let wa = webHost(a), wa == webHost(b) { return true }
         if let ra = a.remoteDesktop, let rb = b.remoteDesktop, ra.on && rb.on, (ra.port ?? 3389) == (rb.port ?? 3389),
            shared { return true }
         return false
@@ -172,6 +179,11 @@ enum ComputerIdentity {
             let t = a?.trimmingCharacters(in: .whitespaces).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             return t?.isEmpty == false ? t : nil
         }
+    }
+
+    private static func webHost(_ c: SyncedComputer) -> String? {
+        guard c.kvm?.type == KVMType.webConsole.rawValue else { return nil }
+        return MacEntry.webConsoleURL(c.kvm?.address).map { "\($0.host() ?? ""):\($0.port ?? -1)".lowercased() }
     }
 
     private static func jetkvmHost(_ c: SyncedComputer) -> String? {
@@ -188,6 +200,14 @@ enum ComputerIdentity {
 protocol DeviceSecretKeeping: AnyObject {
     func hasJetKVMPassword(_ id: String) -> Bool
     func deleteJetKVMPassword(_ id: String)
+    /// A web console KVM's user name and password (`WebConsoleSignIns`).
+    func hasWebConsoleSignIn(_ id: String) -> Bool
+    func deleteWebConsoleSignIn(_ id: String)
+}
+
+extension DeviceSecretKeeping {
+    func hasWebConsoleSignIn(_ id: String) -> Bool { false }
+    func deleteWebConsoleSignIn(_ id: String) {}
 }
 
 final class DeviceSecrets: DeviceSecretKeeping {
@@ -211,6 +231,9 @@ final class DeviceSecrets: DeviceSecretKeeping {
     func deleteJetKVMPassword(_ id: String) {
         SecItemDelete(jetkvmQuery(id) as CFDictionary)
     }
+
+    func hasWebConsoleSignIn(_ id: String) -> Bool { WebConsoleSignIns.shared.stored(id) != nil }
+    func deleteWebConsoleSignIn(_ id: String) { WebConsoleSignIns.shared.set(nil, id: id, origin: nil) }
 }
 
 /// The sync rules and this iPhone's sync state (plan §A5, §A6, §A9).

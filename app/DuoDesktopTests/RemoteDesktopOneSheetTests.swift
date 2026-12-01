@@ -63,7 +63,7 @@ final class RemoteDesktopOneSheetTests: XCTestCase {
         XCTAssertEqual(e.rdpScreen, RDPScreen(size: .hd1080, textSize: .p200))
         XCTAssertFalse(s.macs.contains { $0.id == kvm.id }, "never in Glass Act's list")
         XCTAssertEqual(e.label(.screenSharing), "Remote Desktop")
-        XCTAssertEqual(e.label(.jetkvm), "JetKVM")
+        XCTAssertEqual(e.label(.jetkvm), "KVM")
 
         // A PC gains the Terminal.
         s.update(kvm.id) { $0.terminal = true; $0.sshUser = "someone" }

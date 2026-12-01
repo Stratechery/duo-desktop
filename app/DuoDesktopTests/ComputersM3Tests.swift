@@ -94,7 +94,7 @@ final class ComputersM3Tests: XCTestCase {
         XCTAssertEqual(ComputerNav.others(all, than: .screenSharing), WayIn.inThisBuild.filter { $0 != .screenSharing })
         #if DUO_TERMINAL && DUO_JETKVM
         XCTAssertEqual(ComputerNav.others(all, than: .terminal), [.screenSharing, .jetkvm])
-        XCTAssertEqual(WayIn.jetkvm.insteadTitle, "Open in JetKVM Instead")
+        XCTAssertEqual(WayIn.jetkvm.insteadTitle, "Open in KVM Instead")
         #endif
         XCTAssertEqual(ComputerNav.others(computer("Lab Server", [.terminal]), than: .terminal), [])
     }

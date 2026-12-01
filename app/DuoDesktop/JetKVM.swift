@@ -91,7 +91,9 @@ final class KeychainJetKVMPasswords: JetKVMPasswordStore {
     /// JetKVM is offered in the view switch only with the switch on and an address set.
     static func offered(_ entry: MacEntry?) -> Bool {
         guard let entry else { return false }
-        return entry.jetkvmOn && entry.jetkvmHost != nil
+        // A JetKVM's view in the session itself; a web console is offered too, opening on its own screen
+        // (`SessionModel.webConsole`).
+        return entry.jetkvmOn && entry.kvm == .jetkvm && entry.jetkvmHost != nil
     }
 
     /// The password for a connection. Simulator only: `DUO_JETKVM_PASSWORD_FILE` names a file for the live check
@@ -140,12 +142,12 @@ struct JetKVMSettingsSection: View {
                         .onSubmit(savePassword)
                         .accessibilityIdentifier("settingsJetKVMPassword")
                 }
-                NavigationLink("JetKVM Log") { JetKVMLogView(link: JetKVMLink.for(mac: id)) }
+                NavigationLink("KVM Log") { JetKVMLogView(link: JetKVMLink.for(mac: id)) }
                     .accessibilityIdentifier("settingsJetKVMLog")
             } header: {
                 Text("JetKVM")
             } footer: {
-                Text("The password is kept in this iPhone’s Keychain only. Opening the JetKVM view takes over from anyone else viewing this JetKVM.")
+                Text("The password is kept in this iPhone’s Keychain only. Opening the KVM view takes over from anyone else viewing this JetKVM.")
             }
             .onAppear {
                 hasPassword = JetKVMSettings.passwords.password(mac: id) != nil
@@ -172,13 +174,13 @@ struct JetKVMLogView: View {
     var body: some View {
         List {
             if link.log.isEmpty {
-                Text("Nothing yet. Open the JetKVM view, then come back.").foregroundStyle(.secondary)
+                Text("Nothing yet. Open the KVM view, then come back.").foregroundStyle(.secondary)
             }
             ForEach(Array(link.log.enumerated()), id: \.offset) { _, line in
                 Text(line).font(.caption.monospaced()).textSelection(.enabled)
             }
         }
-        .navigationTitle("JetKVM Log")
+        .navigationTitle("KVM Log")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
