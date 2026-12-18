@@ -52,7 +52,9 @@ Install the Host on a Mac once (see [Installing](#installing)) and that Mac is a
 > - **You use it at your own risk.** It controls real computers: it clicks, types and can type passwords. It can take over a computer's session: signing in with Remote Desktop disconnects whoever is using that PC.
 > - The licence says it in its own words: *"THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT."* Read the whole [LICENSE](LICENSE).
 
-The code here is **build 0.1 (97)**. Read [Known issues](#known-issues) before you start.
+The code here is **build 0.1 (101)**. Read [Known issues](#known-issues) before you start.
+
+**New in build 101: a new phone, and any keyboard layout.** The app notices when it is on a new phone and offers to add this phone's key to each Mac; it never removes keys (see [A new phone](#a-new-phone)). The Mac's Host now follows the Mac's own keyboard layout, Dvorak included, so what is typed on the phone is what appears; the app's own on-screen keyboard can be QWERTY or Dvorak (a Mac's settings, **Our Keyboard**), and a hardware keyboard's shortcuts and named keys reach the Mac. Builds 98 to 100 were not published on their own; their changes are in 101.
 
 **New in build 97: KVM, not just JetKVM.** The JetKVM way in is now called **KVM**, and a KVM has a type: a JetKVM as before, or a **web console**: a computer's built-in management console, a TinyPilot or a similar KVM whose view is its own web page. A web console opens full screen with its own certificate trusted one at a time, its saved sign-in, and pinch to zoom. See [KVM (any computer)](#kvm-any-computer).
 
@@ -203,6 +205,16 @@ By default the app asks Windows for a 1920 × 1080 screen with text at 200%, so 
 | **Terminal on a PC.** The second line says PowerShell. |
 
 If a sign-in fails, the screen says what is wrong (for example a wrong user name) and what to do, with a way to the computer's settings or to another way in.
+
+### A new phone
+
+The phone's key lives on the phone only. A new phone (or a phone restored from another one's backup) has a new key, so your Macs do not know it yet.
+
+- **The app notices.** When the computer list came from another phone, the app opens **This Is a New iPhone** once, over the unlocked app. It lists your Macs with Glass Act Host, each with **Add Key**, and **Add to All**.
+- **Each Mac's Host adds the key**, one Mac at a time, only for a phone that Mac approved as a person's viewer with control. A Mac that cannot be reached stays on the list; add it later from that Mac's settings (**Add This iPhone's Key to Your Macs…**).
+- **It never removes keys.** The old phone's key stays on each Mac. When a Mac adds the key, it says how many other Duo Desktop keys it already has (**This Mac also has 2 other Duo Desktop keys**), so you can remove an old one yourself in `~/.ssh/authorized_keys`.
+- **A name on each key.** The key lines the app adds carry the name in **Name on Your Macs** (the device's name to start with), so you can tell them apart. Lines already on a Mac keep theirs.
+- A Mac's settings show whether this phone's key is on that Mac, checked with the exact key, never assumed from an older record.
 
 ---
 

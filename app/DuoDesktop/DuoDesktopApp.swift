@@ -58,7 +58,20 @@ struct RootView: View {
         }
         .onChange(of: lock.locked) { _, locked in
             if locked { model.releaseHeldInput?() } else { model.unlocked(); connectColdOnOuterScreen() }
+            #if DUO_TERMINAL
+            NewPhoneCenter.shared.lockChanged(locked: locked)
+            if !locked { NewPhoneCenter.shared.appOpen(store: list.store) }
+            #endif
         }
+        #if DUO_TERMINAL
+        // the new-phone sheet, once, over the unlocked app. Hidden by the lock it stays
+        // pending and returns after the unlock (review finding 3).
+        .sheet(isPresented: Binding(get: { NewPhoneCenter.shared.presented(locked: lock.locked) },
+                                    set: { NewPhoneCenter.shared.setPresented($0, locked: lock.locked) }),
+               onDismiss: { NewPhoneCenter.shared.sheetGone(locked: lock.locked) }) {
+            NewPhoneSheet(store: list.store)
+        }
+        #endif
         .task {
             // Project notes (computers-m3) 2: the list's Screen Sharing icon starts the Glass Act session from the
             // address the check found; opening Terminal or JetKVM ends any Glass Act session or attempt first. A
@@ -83,6 +96,10 @@ struct RootView: View {
             // Review fixes: the Terminal and JetKVM links follow the same lock.
             lock.onAccessChange = { AppAccess.set($0) }
             AppAccess.set(lock.access)
+            #if DUO_TERMINAL
+            NewPhoneCenter.shared.launch(store: list.store)
+            if AppAccess.isOpen { NewPhoneCenter.shared.appOpen(store: list.store) }
+            #endif
             model.note("window on the \(sizeClass == .compact ? "outer" : "open") screen, session \(ObjectIdentifier(model).hashValue)")
             // Asked only once the scene is active, so the window is on screen first (first-launch Face ID fix).
             if !SimulatorSwitches.lockNoPrompt { await lock.autoUnlockIfDue(sceneActive: scenePhase == .active) }
@@ -115,6 +132,9 @@ struct RootView: View {
         .onChange(of: model.phase) { _, new in
             if new == .inSession, let demo = SimulatorSwitches.inputDemo { demo(model) }
             if new == .inSession, let tour = SimulatorSwitches.screenTour { tour(model) }
+            #if targetEnvironment(simulator)
+            if new == .inSession, let fixture = SimulatorSwitches.dvorakFixture { fixture(model) }
+            #endif
             if new == .inSession, let after = SimulatorSwitches.leaveAfter {
                 DispatchQueue.main.asyncAfter(deadline: .now() + after) { model.disconnect() }
             }

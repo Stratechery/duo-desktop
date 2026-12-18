@@ -1,0 +1,472 @@
+diff --git a/Apps/Host/TerminalKeyHost.swift b/Apps/Host/TerminalKeyHost.swift
+index 637202f..65af68f 100644
+--- a/Apps/Host/TerminalKeyHost.swift
++++ b/Apps/Host/TerminalKeyHost.swift
+@@ -58,12 +58,13 @@ extension HostController {
+                                           viewer: String, send: @escaping @Sendable (WireTerminalKeyResult) -> Void) {
+         let refusal = authorizedViewers.sshKeyRefusal(for: peer) // Duo Desktop build (review fixes)
+         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+-            let outcome: TerminalKeyInstaller.Outcome = refusal.map { .refused(reason: $0) }
+-                ?? TerminalKeyInstaller.forCurrentUser().install(keyLine)
++            // Duo Desktop build (other Duo keys): the same append, plus the count of other Duo Desktop key lines.
++            let (outcome, other): (TerminalKeyInstaller.Outcome, Int?) = refusal.map { (.refused(reason: $0), nil) }
++                ?? TerminalKeyInstaller.forCurrentUser().installCounting(keyLine)
+             let result = TerminalKeyMacState.result(
+                 requestID: requestID, outcome: outcome, userName: NSUserName(),
+                 remoteLoginOn: TerminalKeyMacState.listening(port: 22),
+-                tmuxPresent: TerminalKeyMacState.tmuxPresent())
++                tmuxPresent: TerminalKeyMacState.tmuxPresent(), otherDuoKeys: other)
+             let line = TerminalKeyMacState.logLine(outcome, viewer: viewer)
+             DispatchQueue.main.async { self?.onStatus(line) }
+             send(result)
+diff --git a/Sources/GlassActCore/TerminalKeyInstall.swift b/Sources/GlassActCore/TerminalKeyInstall.swift
+index 0e28560..617acac 100644
+--- a/Sources/GlassActCore/TerminalKeyInstall.swift
++++ b/Sources/GlassActCore/TerminalKeyInstall.swift
+@@ -116,6 +116,26 @@ public enum TerminalKeyLine {
+     }
+ }
+ 
++extension TerminalKeyLine {
++    /// Duo Desktop build (other Duo keys, new-phone M2): how many key lines in `fileText` other than `key` carry a
++    /// Duo Desktop label. A line counts only when it is exactly `type base64 comment` (single spaces, a known type,
++    /// nothing in front: lines with options, blank lines and `#` lines do not count) and its comment is a Duo
++    /// Desktop label by `DuoKeyLabel.parse` (exact, never a substring). Lines holding `key` itself (same type and
++    /// key text, whatever the comment) are this device's and are not counted.
++    public static func otherDuoKeyCount(excluding key: Parsed, in fileText: String) -> Int {
++        var n = 0
++        // "\r\n" is one Character in Swift, so it is named too (a file saved with Windows line ends).
++        for raw in fileText.split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
++            let fields = raw.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
++            guard fields.count == 3, knownTypes.contains(fields[0]), !fields[1].isEmpty,
++                  DuoKeyLabel.parse(fields[2]) != nil else { continue }
++            if fields[0] == key.type && fields[1] == key.base64 { continue }
++            n += 1
++        }
++        return n
++    }
++}
++
+ /// Appends a checked key to `<home>/.ssh/authorized_keys`.
+ public struct TerminalKeyInstaller: Sendable {
+     public enum Outcome: Equatable, Sendable {
+@@ -135,45 +155,60 @@ public struct TerminalKeyInstaller: Sendable {
+     }
+     #endif
+ 
+-    public func install(_ line: String) -> Outcome {
++    public func install(_ line: String) -> Outcome { installCounting(line).outcome }
++
++    /// Duo Desktop build (other Duo keys): `install`, plus, when the key was added or was already there, how many
++    /// other Duo Desktop key lines the file held (`TerminalKeyLine.otherDuoKeyCount`, over the bytes read before the
++    /// append, which the append leaves as they were). nil when refused. The write is the same as `install`'s.
++    public func installCounting(_ line: String) -> (outcome: Outcome, otherDuoKeys: Int?) {
+         let key: TerminalKeyLine.Parsed
+         switch TerminalKeyLine.check(line) {
+         case let .success(k): key = k
+-        case let .failure(r): return .refused(reason: r.reason)
++        case let .failure(r): return (.refused(reason: r.reason), nil)
+         }
++        let (outcome, read) = append(key)
++        switch outcome {
++        case .installed, .alreadyThere:
++            return (outcome, TerminalKeyLine.otherDuoKeyCount(excluding: key, in: String(decoding: read, as: UTF8.self)))
++        case .refused:
++            return (outcome, nil)
++        }
++    }
++
++    private func append(_ key: TerminalKeyLine.Parsed) -> (Outcome, read: Data) {
+         let fm = FileManager.default
+         let ssh = home.appendingPathComponent(".ssh", isDirectory: true)
+         let file = ssh.appendingPathComponent("authorized_keys")
+         var isDir: ObjCBool = false
+         if fm.fileExists(atPath: ssh.path, isDirectory: &isDir) {
+-            guard isDir.boolValue else { return .refused(reason: "~/.ssh is not a folder") }
++            guard isDir.boolValue else { return (.refused(reason: "~/.ssh is not a folder"), Data()) }
+         } else {
+             do {
+                 try fm.createDirectory(at: ssh, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+             } catch {
+-                return .refused(reason: "could not make ~/.ssh")
++                return (.refused(reason: "could not make ~/.ssh"), Data())
+             }
+         }
+         // Never follow a link at the file itself.
+         if let type = try? fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType,
+            type != .typeRegular {
+-            return .refused(reason: "~/.ssh/authorized_keys is not a plain file")
++            return (.refused(reason: "~/.ssh/authorized_keys is not a plain file"), Data())
+         }
+         let existing: Data
+         if fm.fileExists(atPath: file.path) {
+             guard let d = fm.contents(atPath: file.path) else {
+-                return .refused(reason: "could not read ~/.ssh/authorized_keys")
++                return (.refused(reason: "could not read ~/.ssh/authorized_keys"), Data())
+             }
+             existing = d
+         } else {
+             existing = Data()
+             guard fm.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+-                return .refused(reason: "could not make ~/.ssh/authorized_keys")
++                return (.refused(reason: "could not make ~/.ssh/authorized_keys"), Data())
+             }
+         }
+         if TerminalKeyLine.alreadyPresent(key, in: String(decoding: existing, as: UTF8.self)) {
+-            return .alreadyThere(fingerprint: key.fingerprint)
++            return (.alreadyThere(fingerprint: key.fingerprint), existing)
+         }
+         var add = Data()
+         if let last = existing.last, last != 0x0A { add.append(0x0A) }
+@@ -181,16 +216,16 @@ public struct TerminalKeyInstaller: Sendable {
+         add.append(0x0A)
+         // Append only: every byte already there stays as it was.
+         guard let h = try? FileHandle(forWritingTo: file) else {
+-            return .refused(reason: "could not open ~/.ssh/authorized_keys")
++            return (.refused(reason: "could not open ~/.ssh/authorized_keys"), Data())
+         }
+         defer { try? h.close() }
+         do {
+             try h.seekToEnd()
+             try h.write(contentsOf: add)
+         } catch {
+-            return .refused(reason: "could not write ~/.ssh/authorized_keys")
++            return (.refused(reason: "could not write ~/.ssh/authorized_keys"), Data())
+         }
+-        return .installed(fingerprint: key.fingerprint)
++        return (.installed(fingerprint: key.fingerprint), existing)
+     }
+ }
+ 
+@@ -229,15 +264,17 @@ public enum TerminalKeyMacState {
+     }
+ 
+     /// The answer to one request, from an installer outcome.
++    /// `otherDuoKeys` (Duo Desktop build, other Duo keys): sent only with installed / already there.
+     public static func result(requestID: UInt32, outcome: TerminalKeyInstaller.Outcome, userName: String,
+-                              remoteLoginOn: Bool, tmuxPresent: Bool) -> WireTerminalKeyResult {
+-        switch outcome {
++                              remoteLoginOn: Bool, tmuxPresent: Bool, otherDuoKeys: Int? = nil) -> WireTerminalKeyResult {
++        let other = otherDuoKeys.map { UInt16(clamping: max(0, $0)) }
++        return switch outcome {
+         case .installed:
+             WireTerminalKeyResult(requestID: requestID, status: .installed, remoteLoginOn: remoteLoginOn,
+-                                  tmuxPresent: tmuxPresent, userName: userName)
++                                  tmuxPresent: tmuxPresent, userName: userName, otherDuoKeys: other)
+         case .alreadyThere:
+             WireTerminalKeyResult(requestID: requestID, status: .alreadyThere, remoteLoginOn: remoteLoginOn,
+-                                  tmuxPresent: tmuxPresent, userName: userName)
++                                  tmuxPresent: tmuxPresent, userName: userName, otherDuoKeys: other)
+         case let .refused(reason):
+             WireTerminalKeyResult(requestID: requestID, status: .refused, remoteLoginOn: remoteLoginOn,
+                                   tmuxPresent: tmuxPresent, userName: userName, reason: reason)
+diff --git a/Sources/GlassActWire/Control.swift b/Sources/GlassActWire/Control.swift
+index f43f7f4..778d01c 100644
+--- a/Sources/GlassActWire/Control.swift
++++ b/Sources/GlassActWire/Control.swift
+@@ -836,6 +836,7 @@ public enum ControlMessage: Equatable, Sendable {
+             let reason = Array(r.reason.utf8Prefix(Self.maxTerminalKeyReasonBytes).utf8)
+             body.writeU8(UInt8(reason.count))
+             body.writeBytes(reason)
++            if let n = r.otherDuoKeys { body.writeU16(n) } // Duo Desktop build (other Duo keys): additive
+         }
+         return body.bytes
+     }
+@@ -1098,9 +1099,11 @@ public enum ControlMessage: Equatable, Sendable {
+                   let user = unsafe String(validating: ubytes, as: UTF8.self),
+                   let rlen = r.readU8(), let rbytes = unsafe r.readBytes(Int(rlen)),
+                   let reason = unsafe String(validating: rbytes, as: UTF8.self) else { return nil }
++            // Duo Desktop build (other Duo keys): an optional u16 after the reason; absent from older Hosts.
++            let other: UInt16? = r.remaining >= 2 ? r.readU16() : nil
+             return .terminalKeyResult(WireTerminalKeyResult(
+                 requestID: req, status: status, remoteLoginOn: flags & 1 != 0, tmuxPresent: flags & 2 != 0,
+-                userName: user, reason: reason))
++                userName: user, reason: reason, otherDuoKeys: other))
+         default:
+             return nil
+         }
+diff --git a/Sources/GlassActWire/TerminalKey.swift b/Sources/GlassActWire/TerminalKey.swift
+index 58ad7b0..d774c11 100644
+--- a/Sources/GlassActWire/TerminalKey.swift
++++ b/Sources/GlassActWire/TerminalKey.swift
+@@ -2,6 +2,8 @@
+ // and TERMINAL_KEY_RESULT (0x71, host → viewer). Additive: an older Host skips
+ // 0x70 by its length and never answers, so the viewer falls back after a wait.
+ 
++import Foundation
++
+ /// What the Host answers to one TERMINAL_KEY_INSTALL.
+ public struct WireTerminalKeyResult: Equatable, Sendable {
+     public enum Status: UInt8, Sendable {
+@@ -26,15 +28,21 @@ public struct WireTerminalKeyResult: Equatable, Sendable {
+     public var userName: String
+     /// Plain words, empty unless refused.
+     public var reason: String
++    /// Duo Desktop build (other Duo keys, new-phone M2): with `installed` or `alreadyThere`, how many OTHER key
++    /// lines in the account's `authorized_keys` carry a Duo Desktop label (`DuoKeyLabel`). nil = the Host did not
++    /// say (a Host from before this field, or another status). Additive: a u16 after `reason`; older readers ignore
++    /// bytes after the fields they know.
++    public var otherDuoKeys: UInt16?
+ 
+     public init(requestID: UInt32, status: Status, remoteLoginOn: Bool, tmuxPresent: Bool,
+-                userName: String, reason: String = "") {
++                userName: String, reason: String = "", otherDuoKeys: UInt16? = nil) {
+         self.requestID = requestID
+         self.status = status
+         self.remoteLoginOn = remoteLoginOn
+         self.tmuxPresent = tmuxPresent
+         self.userName = userName
+         self.reason = reason
++        self.otherDuoKeys = otherDuoKeys
+     }
+ }
+ 
+@@ -46,3 +54,91 @@ extension ControlMessage {
+     public static let maxTerminalKeyUserBytes = 255
+     public static let maxTerminalKeyReasonBytes = 255
+ }
++
++/// Duo Desktop build (named key lines, new-phone M2): the comment on a key line Duo Desktop adds. One field that the
++/// strict line check (`TerminalKeyLine.check`: letters, digits and `- . _ @ : +`) already accepts, so a Host from
++/// before this still adds it unchanged:
++/// - `duo-desktop` (the plain label; every line before M2, and a device with no name), or
++/// - `duo-desktop:` + the device's name as UTF-8, base64url without padding (RFC 4648 section 5), at most
++///   `maxNameBytes` bytes of name (cut at a character boundary).
++/// `parse` is exact: the whole comment, canonical base64url only, valid UTF-8, no control characters; anything else
++/// is not a Duo Desktop label.
++public enum DuoKeyLabel: Equatable, Sendable {
++    case plain
++    case named(String)
++
++    public static let plainComment = "duo-desktop"
++    public static let namedPrefix = "duo-desktop:"
++    /// 64 bytes of name = 86 base64url characters; with the prefix 98 bytes, far under the 4096-byte line limit.
++    public static let maxNameBytes = 64
++
++    /// The comment for a device called `name` (trimmed, control characters dropped, cut to `maxNameBytes`).
++    public static func comment(deviceName name: String) -> String {
++        let n = cleanName(name)
++        return n.isEmpty ? plainComment : namedPrefix + base64url(Array(n.utf8))
++    }
++
++    /// The name as it would be written (what `parse` gives back for `comment(deviceName:)`).
++    public static func cleanName(_ name: String) -> String {
++        let kept = String(String.UnicodeScalarView(name.unicodeScalars.filter {
++            !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format
++                || $0 == "\u{200D}" // keep the joiner inside emoji
++        }))
++        let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
++        var out = ""
++        var bytes = 0
++        for ch in trimmed { // whole characters only
++            let n = ch.utf8.count
++            guard bytes + n <= maxNameBytes else { break }
++            out.append(ch); bytes += n
++        }
++        return out.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    /// The label a comment field carries, or nil when it is not a Duo Desktop label.
++    public static func parse(_ comment: String) -> DuoKeyLabel? {
++        if comment == plainComment { return .plain }
++        guard comment.hasPrefix(namedPrefix) else { return nil }
++        let body = String(comment.dropFirst(namedPrefix.count))
++        guard !body.isEmpty, body.utf8.count <= (maxNameBytes * 4 + 2) / 3,
++              let bytes = unbase64url(body), base64url(bytes) == body,
++              let name = String(validating: bytes, as: UTF8.self), !name.isEmpty, cleanName(name) == name
++        else { return nil }
++        return .named(name)
++    }
++
++    private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
++
++    static func base64url(_ bytes: [UInt8]) -> String {
++        var out: [UInt8] = []
++        var i = 0
++        while i < bytes.count {
++            let b0 = bytes[i], b1 = i + 1 < bytes.count ? bytes[i + 1] : 0, b2 = i + 2 < bytes.count ? bytes[i + 2] : 0
++            out.append(alphabet[Int(b0 >> 2)])
++            out.append(alphabet[Int((b0 & 3) << 4 | b1 >> 4)])
++            if i + 1 < bytes.count { out.append(alphabet[Int((b1 & 15) << 2 | b2 >> 6)]) }
++            if i + 2 < bytes.count { out.append(alphabet[Int(b2 & 63)]) }
++            i += 3
++        }
++        return String(decoding: out, as: UTF8.self)
++    }
++
++    static func unbase64url(_ s: String) -> [UInt8]? {
++        var vals: [UInt8] = []
++        for c in s.utf8 {
++            guard let v = alphabet.firstIndex(of: c) else { return nil }
++            vals.append(UInt8(v))
++        }
++        guard vals.count % 4 != 1 else { return nil }
++        var out: [UInt8] = []
++        var i = 0
++        while i < vals.count {
++            let v0 = vals[i], v1 = vals[i + 1]
++            out.append(v0 << 2 | v1 >> 4)
++            if i + 2 < vals.count { out.append((v1 & 15) << 4 | vals[i + 2] >> 2) }
++            if i + 3 < vals.count { out.append((vals[i + 2] & 3) << 6 | vals[i + 3]) }
++            i += 4
++        }
++        return out
++    }
++}
+diff --git a/Sources/glassact-testhost/main.swift b/Sources/glassact-testhost/main.swift
+index aa2f476..ed9d2f0 100644
+--- a/Sources/glassact-testhost/main.swift
++++ b/Sources/glassact-testhost/main.swift
+@@ -578,12 +578,13 @@ final class TestHost: @unchecked Sendable {
+             | (options.displays ? WireCaps.displayList : 0) // Duo Screens build (multi-screen)
+         if let home = options.terminalKeyHome { // Duo Desktop build (terminal key)
+             engine.onTerminalKeyInstall = { [weak engine] requestID, keyLine in
+-                let outcome = TerminalKeyInstaller(home: URL(fileURLWithPath: home)).install(keyLine)
+-                print("glassact-testhost: " + TerminalKeyMacState.logLine(outcome, viewer: "test viewer"))
++                let (outcome, other) = TerminalKeyInstaller(home: URL(fileURLWithPath: home)).installCounting(keyLine)
++                print("glassact-testhost: " + TerminalKeyMacState.logLine(outcome, viewer: "test viewer")
++                    + (other.map { " (other Duo Desktop keys: \($0))" } ?? ""))
+                 engine?.sendTerminalKeyResult(TerminalKeyMacState.result(
+                     requestID: requestID, outcome: outcome, userName: NSUserName(),
+                     remoteLoginOn: TerminalKeyMacState.listening(port: 22),
+-                    tmuxPresent: TerminalKeyMacState.tmuxPresent()))
++                    tmuxPresent: TerminalKeyMacState.tmuxPresent(), otherDuoKeys: other))
+             }
+         }
+         if options.displays {
+diff --git a/Tests/CoreTests/DuoKeyLabelTests.swift b/Tests/CoreTests/DuoKeyLabelTests.swift
+new file mode 100644
+index 0000000..5f223bf
+--- /dev/null
++++ b/Tests/CoreTests/DuoKeyLabelTests.swift
+@@ -0,0 +1,129 @@
++import Foundation
++import Testing
++import GlassActCore
++import GlassActWire
++
++/// Duo Desktop build (new-phone M2): named key lines (`DuoKeyLabel`) and the count of other Duo Desktop keys the
++/// Host answers with the add. Made-up keys (their private halves were thrown away); every write goes to a made-up
++/// home folder.
++@Suite struct DuoKeyLabelTests {
++    static let edBody = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB"
++    static let ecdsaBody = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLcoWin/AYwN3XTYxwOihv81y5nXJvtoQk1miV5XUIVQ5GfIWwjrTD97buqT8BHeMmQCap6c94jNiDEm6DRRPIM="
++    static let otherEd = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGnG2Ha8m0Uw7m3vY0rI8m7JbL1Qo5y3f2s4d6k8a0c2"
++    static let unrelated = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD"
++
++    @Test(arguments: ["Test Phone", "My iPad (2)", "a/b\\c\"d'e `f` $g; h|i", "Téléphone 📱 日本語",
++                      "👨‍👩‍👧 family", "x", "  padded  "])
++    func roundTrip(name: String) throws {
++        let c = DuoKeyLabel.comment(deviceName: name)
++        #expect(c.hasPrefix(DuoKeyLabel.namedPrefix))
++        #expect(DuoKeyLabel.parse(c) == .named(DuoKeyLabel.cleanName(name)))
++        #expect(DuoKeyLabel.cleanName(name) == name.trimmingCharacters(in: .whitespaces))
++        // The whole line passes the line check as it is (unchanged since the first terminal-key Host).
++        guard case .success = TerminalKeyLine.check(Self.edBody + " " + c) else {
++            Issue.record("check refused \(c)"); return
++        }
++    }
++
++    @Test func emptyNameIsThePlainLabel() {
++        for n in ["", "   ", "\n\t", "\u{0007}"] {
++            #expect(DuoKeyLabel.comment(deviceName: n) == "duo-desktop")
++        }
++        #expect(DuoKeyLabel.parse("duo-desktop") == .plain)
++    }
++
++    @Test func overLongNameIsCutAtACharacterAndFitsTheLine() throws {
++        let long = String(repeating: "é", count: 100) // 200 bytes
++        let c = DuoKeyLabel.comment(deviceName: long)
++        guard case let .named(n)? = DuoKeyLabel.parse(c) else { Issue.record("not parsed"); return }
++        #expect(n == String(repeating: "é", count: 32)) // 64 bytes
++        #expect(n.utf8.count <= DuoKeyLabel.maxNameBytes)
++        let emoji = DuoKeyLabel.comment(deviceName: String(repeating: "📱", count: 40)) // 4 bytes each
++        #expect(DuoKeyLabel.parse(emoji) == .named(String(repeating: "📱", count: 16)))
++        // Longest key the app makes is far below; even the biggest RSA line stays under the limit.
++        let line = Self.ecdsaBody + " " + c
++        #expect(line.utf8.count <= ControlMessage.maxTerminalKeyLineBytes)
++        #expect(c.utf8.count <= DuoKeyLabel.namedPrefix.utf8.count + 86)
++        guard case .success = TerminalKeyLine.check(line) else { Issue.record("refused"); return }
++    }
++
++    @Test func parseIsExact() {
++        for bad in ["duo-desktop:", "duo-desktop:A", "duo-desktop:QR", "duo-desktop:QQ==", "duo-desktop:Q+",
++                    "xduo-desktop", "duo-desktop2", "duo-desktopx", "Duo-Desktop", "duo-desktop:%41",
++                    "my-duo-desktop", "duo-desktop:" + String(repeating: "QUFB", count: 30),
++                    "duo-desktop:" + "Bw" /* a control character */, "", "duo"] {
++            #expect(DuoKeyLabel.parse(bad) == nil, "\(bad)")
++        }
++        #expect(DuoKeyLabel.parse("duo-desktop:QQ") == .named("A"))
++    }
++
++    static let fixture = [
++        edBody + " duo-desktop",                                          // this device (plain, as before M2)
++        otherEd + " duo-desktop",                                         // another plain Duo line
++        ecdsaBody + " " + DuoKeyLabel.comment(deviceName: "Old Phone"),   // a named Duo line
++        unrelated + " someone@laptop",                                    // unrelated
++        "# " + otherEd + " duo-desktop",                                  // commented out
++        "#" + unrelated + " duo-desktop",                                 // commented out, no space
++        "no-pty,command=\"duo-desktop\" " + unrelated + " duo-desktop",   // options in front
++        unrelated + " not-duo-desktop:QQ",                                // label only as a substring
++        "",
++    ].joined(separator: "\n") + "\n"
++
++    @Test func countIsExactlyTheOtherDuoLines() throws {
++        guard case let .success(me) = TerminalKeyLine.check(Self.edBody + " " + DuoKeyLabel.comment(deviceName: "New Phone")) else {
++            Issue.record("refused"); return
++        }
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.fixture) == 2)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.fixture.replacingOccurrences(of: "\n", with: "\r\n")) == 2)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: "") == 0)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.edBody + " duo-desktop\n") == 0)
++    }
++
++    private func madeUpHome(with text: String?) throws -> URL {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("duolabel-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir.appendingPathComponent(".ssh"), withIntermediateDirectories: true)
++        if let text { try Data(text.utf8).write(to: dir.appendingPathComponent(".ssh/authorized_keys")) }
++        return dir
++    }
++
++    @Test func addingANamedLineKeepsTheFileAndCounts() throws {
++        // The fixture without this device's line; then the add, then the same add again.
++        let before = Self.fixture.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
++        let home = try madeUpHome(with: before)
++        defer { try? FileManager.default.removeItem(at: home) }
++        let file = home.appendingPathComponent(".ssh/authorized_keys")
++        let line = Self.edBody + " " + DuoKeyLabel.comment(deviceName: "New Phone")
++        let first = TerminalKeyInstaller(home: home).installCounting(line)
++        guard case .installed = first.outcome else { Issue.record("\(first.outcome)"); return }
++        #expect(first.otherDuoKeys == 2)
++        let after = try Data(contentsOf: file)
++        #expect(after == Data((before + line + "\n").utf8)) // the old bytes, byte for byte, plus one line
++        let again = TerminalKeyInstaller(home: home).installCounting(line)
++        guard case .alreadyThere = again.outcome else { Issue.record("\(again.outcome)"); return }
++        #expect(again.otherDuoKeys == 2) // its own line is not counted
++        #expect(try Data(contentsOf: file) == after)
++        let refused = TerminalKeyInstaller(home: home).installCounting("no-pty " + line)
++        #expect(refused.otherDuoKeys == nil)
++    }
++
++    @Test func wireCarriesTheCountAndOlderHostsSayNothing() {
++        func roundTrip(_ m: ControlMessage) -> ControlMessage? {
++            var d = ControlDeframer()
++            d.append(m.encoded())
++            if case let .message(got) = d.next() { return got }
++            return nil
++        }
++        let with = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 9, status: .installed, remoteLoginOn: true, tmuxPresent: true, userName: "someone", otherDuoKeys: 1))
++        let without = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 9, status: .installed, remoteLoginOn: true, tmuxPresent: true, userName: "someone"))
++        #expect(roundTrip(with) == with)
++        #expect(roundTrip(without) == without) // a Host from before: nil, the app shows no line
++        // The addition is only two bytes at the end: an older reader stops after `reason` and ignores them.
++        let a = with.encoded(), b = without.encoded()
++        #expect(a.count == b.count + 2)
++        #expect(Array(a.suffix(2)) == [0, 1] || Array(a.suffix(2)) == [1, 0])
++        #expect(TerminalKeyMacState.result(requestID: 1, outcome: .refused(reason: "x"), userName: "u",
++                                           remoteLoginOn: true, tmuxPresent: true, otherDuoKeys: 3).otherDuoKeys == nil)
++    }
++}

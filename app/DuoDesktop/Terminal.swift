@@ -171,6 +171,13 @@ final class TerminalSession: NSObject, TerminalViewDelegate {
     /// Locked: the link closes and holds. Open: it resumes (reconnect, reattach) and any deferred start runs.
     /// Away: the link's own `mayConnect` stops new attempts; a live link is kept.
     func accessChanged(_ state: AppAccess.State) {
+        // a lock retires this Terminal's pending Host Add (only that request; a
+        // shared screen-sharing session is left running). The unlock asks again with a fresh request.
+        if state == .locked, keyRequestCancel != nil {
+            let again = keyRequestAgain
+            cancelKeyRequest()
+            if let again { whenOpen = again }
+        }
         Self.apply(state, to: link)
         if state == .open, let start = whenOpen {
             whenOpen = nil
@@ -219,6 +226,11 @@ final class TerminalSession: NSObject, TerminalViewDelegate {
                                                          keyState: TerminalKeyByHost.states.state(for: macID))
                         self?.problem = p
                         TerminalProblems.shared.set(p, for: macID)
+                        // a refused key on a record that said installed is stale at once
+                        // (a wrong user name is not: the key may be right for the Host's account).
+                        if kind == .signInRefused, p == .keyRefused(user: user) {
+                            TerminalKeyByHost.states.markNotOnMac(macID)
+                        }
                     }
                 }
             }
@@ -306,6 +318,12 @@ final class TerminalSession: NSObject, TerminalViewDelegate {
                     MainActor.assumeIsolated {
                         self?.status = p.text + (p.retries ? " Trying again…" : "")
                         TerminalComputerProblems.shared.set(p, for: id)
+                        // a Mac whose record said installed and that refuses this key for
+                        // the Host's own account is stale at once (another user name proves nothing about the key).
+                        if !tailscale, error is SSHSignInRefused,
+                           let s = TerminalKeyByHost.states.state(for: id), s.user.isEmpty || s.user == user {
+                            TerminalKeyByHost.states.markNotOnMac(id)
+                        }
                     }
                 }
             }
@@ -334,8 +352,21 @@ final class TerminalSession: NSObject, TerminalViewDelegate {
         }
     }
 
+    /// the Host key request this Terminal started (stale key), cancelled when it
+    /// closes or asks again.
+    @ObservationIgnored var keyRequestCancel: (@MainActor () -> Void)?
+    /// how to ask again after a lock retired the pending request.
+    @ObservationIgnored var keyRequestAgain: (() -> Void)?
+    func cancelKeyRequest() {
+        let c = keyRequestCancel
+        keyRequestCancel = nil
+        keyRequestAgain = nil
+        c?()
+    }
+
     /// Leaving a terminal-only computer (the back button): the link closes; tmux keeps the session on the computer.
     func disconnect() {
+        cancelKeyRequest()
         link?.stop()
         link = nil
         linkKey = nil
@@ -553,25 +584,35 @@ struct TerminalSettingsSection: View {
             }
             if entry.terminalOn {
                 Section {
+                    PhoneNameField()
                     if TerminalKeyByHost.states.askingOnMac.contains(id) {
                         // Review fixes 2: the Host is asking its user once (an approval from before it recorded this).
                         Text("Approve on the Mac").accessibilityIdentifier("settingsTerminalKeyState")
-                    } else if let line = TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: id)) {
+                    } else if let line = TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: id),
+                                                                         currentKey: TerminalKeyByHost.currentKeyFingerprint()) {
                         Text(line).accessibilityIdentifier("settingsTerminalKeyState")
+                    }
+                    if let other = TerminalKeyByHost.otherKeysLine(TerminalKeyByHost.states.state(for: id),
+                                                                   currentKey: TerminalKeyByHost.currentKeyFingerprint()) {
+                        Text(other).foregroundStyle(.secondary).accessibilityIdentifier("settingsOtherDuoKeys")
                     }
                     Button("Add This Phone's Key to the Mac…") { installing = true }
                         .accessibilityIdentifier("settingsTerminalAddKey")
+                    // the new-phone sheet reopens from here.
+                    Button(NewPhoneWords.reopen(device: NewPhoneWords.device)) { NewPhoneCenter.shared.show(store: store) }
+                        .accessibilityIdentifier("settingsNewPhoneSheet")
                     if let k = try? TerminalKeys.phoneKey() {
-                        Text(k.authorizedKeysLine(comment: "duo-desktop"))
+                        Text(k.authorizedKeysLine(comment: TerminalKeys.comment))
                             .font(.caption.monospaced()).textSelection(.enabled)
-                        Button("Copy This Phone's Key") { UIPasteboard.general.string = k.authorizedKeysLine(comment: "duo-desktop") }
+                        Button("Copy This Phone's Key") { UIPasteboard.general.string = k.authorizedKeysLine(comment: TerminalKeys.comment) }
                     }
                 } header: {
                     Text("This Phone's SSH Key")
                 } footer: {
-                    Text("Duo Desktop asks the Mac's Host to add this key. If the Host is too old to do that, add it with the Mac's password or copy it.")
+                    Text("Duo Desktop asks the Mac's Host to add this key. If the Host is too old to do that, add it with the Mac's password or copy it. \(PhoneNameField.footer)")
                 }
                 .sheet(isPresented: $installing) { TerminalKeyInstallSheet(entry: entry) }
+                .id("settings.terminalKey")
             }
         }
     }
@@ -595,6 +636,16 @@ struct TerminalKeyState: Codable, Equatable {
     var tmuxPresent = true
     var user = ""
     var reason = ""
+    /// the fingerprint of this phone's key the Host answered for (nil in records saved
+    /// before it: checked, not trusted). A different current key makes the record stale, whatever it says.
+    var keyFingerprint: String?
+    /// The Mac refused this phone's key (a key-only check, or a refused sign-in on a record that said installed).
+    var notOnMac: Bool?
+    /// The last check could not tell (offline, locked, changed host key, wrong user…): its reason.
+    var notCheckedReason: String?
+    /// with this answer, how many other Duo Desktop key lines the Mac's account holds (the
+    /// Host's count). nil = not said (an older Host, or a record saved before the count): no line is shown.
+    var otherDuoKeys: Int?
 
     init(answer: Answer, remoteLoginOn: Bool = true, tmuxPresent: Bool = true, user: String = "", reason: String = "") {
         self.answer = answer
@@ -612,6 +663,7 @@ struct TerminalKeyState: Codable, Equatable {
         }
         self.init(answer: a, remoteLoginOn: r.remoteLoginOn, tmuxPresent: r.tmuxPresent, user: r.userName,
                   reason: r.reason)
+        otherDuoKeys = r.otherDuoKeys.map(Int.init)
     }
 
     var keyOnMac: Bool { answer == .installed || answer == .alreadyThere }
@@ -629,6 +681,12 @@ struct TerminalKeyState: Codable, Equatable {
         if let s = cache[mac] { return s }
         guard let d = defaults.data(forKey: "terminalKeyState.\(mac)") else { return nil }
         return try? JSONDecoder().decode(TerminalKeyState.self, from: d)
+    }
+
+    func markNotOnMac(_ mac: String) {
+        guard var s = state(for: mac), s.keyOnMac else { return }
+        s.notOnMac = true
+        set(s, for: mac)
     }
 
     func set(_ s: TerminalKeyState, for mac: String) {
@@ -657,20 +715,104 @@ struct TerminalKeyState: Codable, Equatable {
         case noSession
     }
 
+    /// one Add request, captured once. Its Mac, the parts of
+    /// the entry the answer is about (addresses, ports, host key, account, sign-in), and the key it sent; cancelling
+    /// it retires its callback and deadline, so nothing it started writes state afterwards (a timeout included).
+    @MainActor final class Request {
+        struct Target: Equatable {
+            var tailscale: String?, home: String?, port: UInt16, hostKey: String?, sshUser: String?, sshPort: UInt16
+            var terminal: Bool, signIn: TerminalSignIn?
+            init(_ e: MacEntry) {
+                tailscale = e.tailscale; home = e.home; port = e.port; hostKey = e.key; sshUser = e.sshUser
+                sshPort = e.sshPortValue; terminal = e.terminal == true; signIn = e.terminalSignIn
+            }
+        }
+        let macID: String
+        let target: Target
+        /// The fingerprint of the key sent (never a later lookup).
+        let keyFingerprint: String
+        private var retired = false
+        private var onCancel: [@MainActor () -> Void] = []
+        /// a lock retires the request for good. The app's lock count when it began;
+        /// any lock since then means it was interrupted, even once the app is open again.
+        private let locksAtStart = AppAccess.locks
+        nonisolated(unsafe) private var lockWatch: NSObjectProtocol?
+
+        /// Cancelled, or interrupted by a lock since it began (sticky).
+        var cancelled: Bool { retired || AppAccess.locks != locksAtStart }
+
+        init(entry: MacEntry, keyFingerprint: String) {
+            macID = entry.id
+            target = Target(entry)
+            self.keyFingerprint = keyFingerprint
+            // Synchronously on the posting (main) thread, so the retirement lands before anything else sees the lock.
+            lockWatch = NotificationCenter.default.addObserver(forName: AppAccess.changed, object: nil, queue: nil) {
+                [weak self] n in
+                guard (n.object as? AppAccess.State) == .locked else { return }
+                MainActor.assumeIsolated { self?.retireForLock() }
+            }
+        }
+        deinit { if let w = lockWatch { NotificationCenter.default.removeObserver(w) } }
+
+        func cancel() {
+            guard !retired else { return }
+            retired = true
+            if let w = lockWatch { NotificationCenter.default.removeObserver(w); lockWatch = nil }
+            let c = onCancel
+            onCancel = []
+            c.forEach { $0() }
+        }
+        func whenCancelled(_ f: @escaping @MainActor () -> Void) {
+            if cancelled { retireForLock(); f() } else { onCancel.append(f) }
+        }
+        /// True when a lock (not a caller's cancel) ended it.
+        private(set) var endedByLock = false
+        private func retireForLock() {
+            guard !retired else { return }
+            endedByLock = true
+            cancel()
+        }
+
+        /// May an answer to this request be saved now: never cancelled or interrupted by a lock, the app open, the
+        /// same Mac/account/endpoint, and this phone's key still the one sent.
+        func stillCurrent(store: MacStore) -> Bool {
+            guard !cancelled, AppAccess.isOpen, let e = store.entry(macID), Target(e) == target else { return false }
+            return TerminalKeyByHost.currentKey() == keyFingerprint
+        }
+    }
+
+    /// This phone's key fingerprint now (tests replace it).
+    static var currentKey: @MainActor () -> String? = { currentKeyFingerprint() }
+
     /// Asks the Host of `macID` (only over its running session) to add this phone's key; records what it said and
-    /// fills the SSH user name from its answer when the name is empty.
+    /// fills the SSH user name from its answer when the name is empty. Returns a cancel for this request only.
+    @discardableResult
     static func ask(macID: String, store: MacStore, asking: @escaping @MainActor () -> Void = {},
-                    done: @escaping @MainActor (Outcome) -> Void) {
-        guard let live, live.macID == macID, let controller = live.controller,
-              let key = try? TerminalKeys.phoneKey() else { done(.noSession); return }
-        send(controller: controller, keyLine: key.authorizedKeysLine(comment: "duo-desktop"), asking: {
+                    done: @escaping @MainActor (Outcome) -> Void) -> @MainActor () -> Void {
+        guard AppAccess.isOpen, let entry = store.entry(macID), let key = try? TerminalKeys.phoneKey() else {
+            done(.noSession); return {}
+        }
+        let request = Request(entry: entry, keyFingerprint: key.fingerprint)
+        guard ask(request, keyLine: key.authorizedKeysLine(comment: TerminalKeys.comment), store: store, asking: asking,
+                  done: done) else { done(.noSession); return {} }
+        return { request.cancel() }
+    }
+
+    /// The live-session half of `ask` for an already captured request; false when there is no live session.
+    private static func ask(_ request: Request, keyLine: String, store: MacStore,
+                            asking: @escaping @MainActor () -> Void, done: @escaping @MainActor (Outcome) -> Void) -> Bool {
+        let macID = request.macID
+        guard let live, live.macID == macID, let controller = live.controller else { return false }
+        request.whenCancelled { states.askingOnMac.remove(macID) }
+        send(controller: controller, keyLine: keyLine, request: request, asking: {
             states.askingOnMac.insert(macID)
             asking()
         }) { outcome in
             states.askingOnMac.remove(macID)
-            record(outcome, macID: macID, store: store)
+            record(outcome, request: request, store: store)
             done(outcome)
         }
+        return true
     }
 
     /// Project notes 6: what asking from the Add sheet came to.
@@ -684,27 +826,54 @@ struct TerminalKeyState: Codable, Equatable {
     /// open. Over the running session when there is one; otherwise over a short link opened for this request only
     /// (the same `ViewerController` a session uses, so the Host's approval and sign-in rules apply unchanged), closed
     /// as soon as the Host answers or `connectSeconds` pass.
+    /// Returns a cancel: this request's callback, deadline and link end at once and nothing more is reported or
+    /// saved. A shared screen-sharing session itself is left running.
+    /// `liveLockNotice` (the Add Computer sheet): over a running session, a lock
+    /// that retires the request also tells the caller once "app locked", as the temporary link does. Only a notice:
+    /// the retired request still records nothing, and nothing follows it. Other callers (the Terminal asks again
+    /// after the unlock) leave it off and hear nothing, as before.
+    @discardableResult
     static func askOpening(entry: MacEntry, store: MacStore, identity: SecIdentity?, connectSeconds: Double = 20,
+                           liveLockNotice: Bool = false,
                            asking: @escaping @MainActor () -> Void = {},
-                           done: @escaping @MainActor (LinkOutcome) -> Void) {
-        if let live, live.macID == entry.id, live.controller != nil {
-            ask(macID: entry.id, store: store, asking: asking) { done(.answered($0)) }
-            return
+                           done: @escaping @MainActor (LinkOutcome) -> Void) -> @MainActor () -> Void {
+        // The lock first, for either path (review finding 1).
+        guard AppAccess.isOpen else { done(.noLink(TerminalComputerCheck.lockedText)); return {} }
+        guard let key = try? TerminalKeys.phoneKey() else { done(.noLink("This iPhone has no key.")); return {} }
+        let request = Request(entry: entry, keyFingerprint: key.fingerprint)
+        let keyLine = key.authorizedKeysLine(comment: TerminalKeys.comment)
+        var heard = false // the live branch's caller has had its one outcome
+        if ask(request, keyLine: keyLine, store: store, asking: asking, done: { heard = true; done(.answered($0)) }) {
+            if liveLockNotice {
+                // Runs after the request's own cancel steps (callback detached, "asking on the Mac" cleared).
+                request.whenCancelled {
+                    guard !heard, request.endedByLock else { return }
+                    heard = true
+                    done(.noLink(TerminalComputerCheck.lockedText))
+                }
+            }
+            return { request.cancel() }
         }
-        guard AppAccess.isOpen else { done(.noLink(TerminalComputerCheck.lockedText)); return }
-        guard let key = try? TerminalKeys.phoneKey() else { done(.noLink("This iPhone has no key.")); return }
         guard let host = entry.lastAddress.flatMap({ entry.address($0) }) ?? entry.addresses.first?.host else {
-            done(.noLink("\(entry.name) has no address.")); return
+            done(.noLink("\(entry.name) has no address.")); return {}
         }
         let c = ViewerController(host: host, port: entry.port, fingerprint: entry.key ?? "", identity: identity,
                                  videoDecoders: .glassAct(av1: false), deviceName: SessionModel.deviceName)
         let state = OpenLinkState()
-        let finish: @MainActor (LinkOutcome) -> Void = { o in
-            guard !state.finished else { return }
+        let close: @MainActor () -> Bool = {
+            guard !state.finished else { return false }
             state.finished = true
             state.timer?.invalidate()
             if let w = state.watch { NotificationCenter.default.removeObserver(w) }
             c.stop()
+            return true
+        }
+        // A lock still tells the caller the app locked (as before); a caller's own cancel reports nothing.
+        request.whenCancelled { if close(), request.endedByLock { done(.noLink(TerminalComputerCheck.lockedText)) } }
+        // every end of this link also ends the request, so a late send answer or deadline records nothing.
+        let finish: @MainActor (LinkOutcome) -> Void = { o in
+            guard !request.cancelled, close() else { return }
+            request.cancel()
             done(o)
         }
         c.onConnectionFailed = { MainActor.assumeIsolated { finish(.noLink("Glass Act Host for Duo Desktop on \(entry.name) did not answer.")) } }
@@ -726,27 +895,32 @@ struct TerminalKeyState: Codable, Equatable {
                     return
                 }
                 c.configuredGrid { grid in
-                    guard grid != nil, !state.sent, !state.finished else { return }
+                    guard grid != nil, !state.sent, !state.finished, !request.cancelled else { return }
                     state.sent = true
-                    send(controller: c, keyLine: key.authorizedKeysLine(comment: "duo-desktop"), asking: asking) { o in
-                        record(o, macID: entry.id, store: store)
+                    send(controller: c, keyLine: keyLine, request: request, asking: asking) { o in
+                        guard !state.finished, !request.cancelled else { return }
+                        record(o, request: request, store: store)
                         finish(.answered(o))
                     }
                 }
             }
         }
+        return { request.cancel() }
     }
 
     /// The request itself, over any channel (tests use a fake that answers, or one that never does).
     /// The Host may first say it is asking its user (`.askingOnMac`, an approval from before it recorded SSH-key
     /// permission): `asking` runs, and the wait for the real answer becomes `askingWaitSeconds`.
-    static func send(controller: some TerminalKeyChannel, keyLine: String, asking: @escaping @MainActor () -> Void = {},
+    /// `request`: cancelling it retires this send (no `done`, its deadlines ignored, its callback detached when it is
+    /// still the channel's).
+    static func send(controller: some TerminalKeyChannel, keyLine: String, request: Request? = nil,
+                     asking: @escaping @MainActor () -> Void = {},
                      done: @escaping @MainActor (Outcome) -> Void) {
         let id = UInt32.random(in: 1...UInt32.max)
         var finished = false
         var deadline = 0 // only the newest deadline counts
         let finish: @MainActor (Outcome) -> Void = { o in
-            guard !finished else { return }
+            guard !finished, request?.cancelled != true else { return }
             finished = true
             done(o)
         }
@@ -757,10 +931,11 @@ struct TerminalKeyState: Codable, Equatable {
                 MainActor.assumeIsolated { if mine == deadline { finish(o) } }
             }
         }
-        controller.onTerminalKeyResult = { r in
-            guard r.requestID == id else { return }
+        let owner = RequestOwner(id: id)
+        controller.onTerminalKeyResult = { [owner] r in
+            guard r.requestID == owner.id else { return }
             MainActor.assumeIsolated {
-                guard !finished else { return }
+                guard !finished, request?.cancelled != true else { return }
                 if r.status == .askingOnMac {
                     wait(askingWaitSeconds, .answered(WireTerminalKeyResult(
                         requestID: id, status: .refused, remoteLoginOn: r.remoteLoginOn, tmuxPresent: r.tmuxPresent,
@@ -771,16 +946,39 @@ struct TerminalKeyState: Codable, Equatable {
                 }
             }
         }
+        owners[ObjectIdentifier(controller)] = id
+        request?.whenCancelled { [weak controller] in
+            finished = true
+            deadline += 1
+            guard let controller, owners[ObjectIdentifier(controller)] == id else { return }
+            owners[ObjectIdentifier(controller)] = nil
+            controller.onTerminalKeyResult = nil
+        }
+        guard request?.cancelled != true else { return }
         controller.installTerminalKey(requestID: id, keyLine: keyLine) { sent in
             if !sent { MainActor.assumeIsolated { finish(.noSession) } }
         }
         wait(waitSeconds, .olderHost)
     }
+    /// Which request's callback each channel carries now (a cancel detaches only its own).
+    private static var owners: [ObjectIdentifier: UInt32] = [:]
+    private final class RequestOwner: @unchecked Sendable { let id: UInt32; init(id: UInt32) { self.id = id } }
 
-    static func record(_ outcome: Outcome, macID: String, store: MacStore) {
+    /// Records an answer to `request` only while it is still current (`Request.stillCurrent`): a cancelled request,
+    /// a locked app, a changed address/account/host key/sign-in, or a different key now records nothing.
+    static func record(_ outcome: Outcome, request: Request, store: MacStore) {
+        guard request.stillCurrent(store: store) else { return }
+        record(outcome, macID: request.macID, store: store, keyFingerprint: request.keyFingerprint)
+    }
+
+    /// `keyFingerprint`: the key captured and sent in that request, never a fresh lookup now. A Mac
+    /// removed meanwhile records nothing. Callers with a request use `record(_:request:store:)`.
+    static func record(_ outcome: Outcome, macID: String, store: MacStore, keyFingerprint: String?) {
+        guard store.entry(macID) != nil else { return }
         switch outcome {
         case let .answered(r):
-            let s = TerminalKeyState(r)
+            var s = TerminalKeyState(r)
+            if s.keyOnMac { s.keyFingerprint = keyFingerprint }
             states.set(s, for: macID)
             if s.keyOnMac, !s.user.isEmpty, (store.entry(macID)?.sshUser ?? "").isEmpty {
                 store.update(macID) { $0.sshUser = s.user }
@@ -792,30 +990,66 @@ struct TerminalKeyState: Codable, Equatable {
         }
     }
 
-    /// The Terminal view: ask the Host first unless it already said the key is there, then connect.
+    /// Opens the Host link for a stale or unchecked Terminal (tests replace it).
+    static var openHost: @MainActor (_ entry: MacEntry, _ store: MacStore, _ asking: @escaping @MainActor () -> Void,
+                                     _ done: @escaping @MainActor (LinkOutcome) -> Void) -> @MainActor () -> Void = {
+        entry, store, asking, done in
+        askOpening(entry: entry, store: store, identity: SessionModel.app.identity, asking: asking, done: done)
+    }
+
+    /// The Terminal view: ask the Host first unless it already said this key is there, then connect. A stale or
+    /// unchecked record asks over the running session, or else over the bounded Host-opening link (review finding 4),
+    /// with the same cancel and record guards; the session keeps the cancel (closing the Terminal ends it).
     static func thenConnect(_ session: TerminalSession, entry: MacEntry?, store: MacStore) {
+        session.cancelKeyRequest()
         guard let entry else { session.connect(nil); return }
-        if states.state(for: entry.id)?.keyOnMac == true && entry.sshUser != nil {
+        if keyStatus(states.state(for: entry.id), currentKey: currentKeyFingerprint()) == .installed && entry.sshUser != nil {
             session.connect(entry); return
         }
         session.status = "Asking \(entry.name) to add this phone's key…"
-        ask(macID: entry.id, store: store, asking: { session.status = "Approve on the Mac" }) { outcome in
-            if case let .answered(r) = outcome, r.status == .refused {
+        var answered = false
+        let cancel = openHost(entry, store, { session.status = "Approve on the Mac" }) { [weak session] outcome in
+            answered = true
+            guard let session else { return }
+            session.keyRequestCancel = nil
+            session.keyRequestAgain = nil
+            if case let .answered(.answered(r)) = outcome, r.status == .refused {
                 session.status = "\(entry.name) did not add the key: \(r.reason)."
             }
             session.connect(store.entry(entry.id) ?? entry)
         }
+        if !answered {
+            session.keyRequestCancel = cancel
+            session.keyRequestAgain = { [weak session] in
+                guard let session else { return }
+                thenConnect(session, entry: store.entry(entry.id) ?? entry, store: store)
+            }
+        }
+    }
+
+    /// Never removing keys: "This Mac also has N
+    /// other Duo Desktop key(s)", from the Host's last answer for this phone's current key. Never "old": another key
+    /// may be an iPad or someone else's device. nil (no line) for 0, an older Host, or a record that is
+    /// not this key's installed answer.
+    static func otherKeysLine(_ s: TerminalKeyState?, currentKey: String?) -> String? {
+        guard let s, keyStatus(s, currentKey: currentKey) == .installed, let n = s.otherDuoKeys, n > 0 else { return nil }
+        return n == 1 ? "This Mac also has 1 other Duo Desktop key" : "This Mac also has \(n) other Duo Desktop keys"
     }
 
     /// The settings line: the key is on this Mac, or what is missing.
-    static func settingsLine(_ s: TerminalKeyState?) -> String? {
+    /// never "installed" for a stale or unchecked record.
+    static func settingsLine(_ s: TerminalKeyState?, currentKey: String?) -> String? {
         guard let s else { return nil }
-        switch s.answer {
+        switch keyStatus(s, currentKey: currentKey) ?? .refused {
         case .olderHost:
             return "This Mac's Host can't add the key. Add it with the Mac's password, or copy it."
         case .refused:
             return "The Mac did not add the key: \(s.reason)."
-        case .installed, .alreadyThere:
+        case .notOnMac:
+            return notOnMacText
+        case let .notChecked(why):
+            return "Key not checked yet: \(why)"
+        case .installed:
             var missing: [String] = []
             // Reviewer: the Host only sees that the SSH port is listening, not the Remote Login setting itself.
             if !s.remoteLoginOn { missing.append("This Mac's SSH port is not listening (turn on Remote Login)") }
@@ -909,6 +1143,11 @@ enum TerminalProblem: Equatable {
 // MARK: - The phone's key and the Macs' host keys
 
 @MainActor enum TerminalKeys {
+    /// the comment on this device's key line, `duo-desktop:` + its name (base64url, see
+    /// `DuoKeyLabel`), one field every Host's line check already accepts; plain `duo-desktop` when there is no name.
+    /// The name is the one typed for this device (`PhoneName`), else "iPhone"/"iPad".
+    static var comment: String { DuoKeyLabel.comment(deviceName: PhoneName.shared.name) }
+
     /// The phone's SSH key: Secure Enclave where there is one, Keychain otherwise. The simulator build is unsigned
     /// (no Keychain access group), so there it is a file; `--terminal-key-file <path>` names one for the live check.
     static func phoneKey() throws -> PhoneKey {
@@ -981,7 +1220,7 @@ struct TerminalKeyInstallSheet: View {
         defer { working = false }
         do {
             let key = try TerminalKeys.phoneKey()
-            guard let cmd = AuthorizedKeys.installCommand(key.authorizedKeysLine(comment: "duo-desktop")) else { return }
+            guard let cmd = AuthorizedKeys.installCommand(key.authorizedKeysLine(comment: TerminalKeys.comment)) else { return }
             let c = try await SSHConnection.connect(host: host, user: user, signIn: .password(pw),
                                                     hostKeys: TerminalKeys.hostKeys,
                                                     hostKeyID: sshHostKeyID(mac: entry.id))

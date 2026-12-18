@@ -10,3 +10,4 @@ glassact-typing-notices.patch
 glassact-overview-snapshots.patch
 glassact-auto-unlock.patch
 duo-terminal-key-install-on-main.patch
+duo-terminal-key-other-keys.patch

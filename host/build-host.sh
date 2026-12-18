@@ -11,13 +11,16 @@ set -eu
 [ $# -eq 4 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
 src=$(cd "$1" && pwd); identity=$2; team=$3; prefix=$4
 PATH="/opt/homebrew/opt/rustup/bin:$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"; export PATH
-printf 'DEVELOPMENT_TEAM = %s\nGLASSACT_BUNDLE_PREFIX = %s\n' "$team" "$prefix" > "$src/Apps/Signing.local.xcconfig"
+# Each target keeps its own no-team entitlements (Host: none; its HostNetworkService: sandbox + network), so no
+# provisioning profile is needed and the network service stays sandboxed.
+printf 'DEVELOPMENT_TEAM = %s\nGLASSACT_BUNDLE_PREFIX = %s\nGLASSACT_ENTITLEMENTS_%s = Shared/$(TARGET_NAME)-NoTeam.entitlements\n' \
+  "$team" "$prefix" "$team" > "$src/Apps/Signing.local.xcconfig"
 commit=$(git -C "$src" rev-parse --short=7 HEAD)
 cd "$src/Apps"
 xcodebuild -project GlassActApps.xcodeproj -scheme Host -configuration Release ARCHS=arm64 \
   -derivedDataPath "$src/.host-build" \
   'GLASSACT_SPARKLE_PUBLIC_KEY=' CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$identity" \
-  PROVISIONING_PROFILE_SPECIFIER= CODE_SIGN_ENTITLEMENTS=Shared/Host-NoTeam.entitlements \
+  PROVISIONING_PROFILE_SPECIFIER= \
   CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO "GLASSACT_COMMIT=$commit" build
 app="$src/.host-build/Build/Products/Release/Glass Act Host.app"
 codesign --verify --deep --strict "$app"

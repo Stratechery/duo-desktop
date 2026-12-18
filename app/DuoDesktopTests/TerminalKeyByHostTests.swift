@@ -78,7 +78,7 @@ final class TerminalKeyByHostTests: XCTestCase {
         XCTAssertEqual(asked, 1)
         guard case let .answered(r) = try XCTUnwrap(got) else { return XCTFail("\(String(describing: got))") }
         XCTAssertEqual(r.status, .refused)
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(TerminalKeyState(r)),
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(TerminalKeyState(r), currentKey: "SHA256:k"),
                        "The Mac did not add the key: this Mac's user did not allow this device to add SSH keys.")
     }
 
@@ -92,12 +92,12 @@ final class TerminalKeyByHostTests: XCTestCase {
         guard case let .answered(r) = o else { return XCTFail("\(o)") }
         XCTAssertEqual(r.status, .installed)
         let s = try store()
-        TerminalKeyByHost.record(o, macID: "M1", store: s)
+        TerminalKeyByHost.record(o, macID: "M1", store: s, keyFingerprint: "SHA256:k")
         XCTAssertEqual(s.entry("M1")?.sshUser, "someone")
         XCTAssertEqual(TerminalKeyByHost.states.state(for: "M1")?.keyOnMac, true)
 
         s.update("M1") { $0.sshUser = "mine" }
-        TerminalKeyByHost.record(o, macID: "M1", store: s)
+        TerminalKeyByHost.record(o, macID: "M1", store: s, keyFingerprint: "SHA256:k")
         XCTAssertEqual(s.entry("M1")?.sshUser, "mine")
     }
 
@@ -110,9 +110,9 @@ final class TerminalKeyByHostTests: XCTestCase {
         let o = try XCTUnwrap(outcome(ch))
         XCTAssertEqual(o, .olderHost)
         let s = try store()
-        TerminalKeyByHost.record(o, macID: "M1", store: s)
+        TerminalKeyByHost.record(o, macID: "M1", store: s, keyFingerprint: "SHA256:k")
         XCTAssertNil(s.entry("M1")?.sshUser)
-        let line = try XCTUnwrap(TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: "M1")))
+        let line = try XCTUnwrap(TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: "M1"), currentKey: "SHA256:k"))
         XCTAssertTrue(line.contains("password") && line.contains("copy"), line)
     }
 
@@ -121,21 +121,22 @@ final class TerminalKeyByHostTests: XCTestCase {
         let ch = FakeChannel()
         ch.running = false
         XCTAssertEqual(outcome(ch), .noSession)
-        TerminalKeyByHost.record(.noSession, macID: "M1", store: try store())
+        TerminalKeyByHost.record(.noSession, macID: "M1", store: try store(), keyFingerprint: "SHA256:k")
         XCTAssertNil(TerminalKeyByHost.states.state(for: "M1"))
     }
 
     /// Claim: the settings line says "Key installed on this Mac", or what is missing.
     func testSettingsLine() {
         typealias S = TerminalKeyState
-        XCTAssertNil(TerminalKeyByHost.settingsLine(nil))
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(S(answer: .installed)), "Key installed on this Mac")
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(S(answer: .alreadyThere)), "Key installed on this Mac")
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(S(answer: .installed, remoteLoginOn: false)),
+        func K(_ s: S) -> S { var s = s; s.keyFingerprint = "SHA256:k"; return s }
+        XCTAssertNil(TerminalKeyByHost.settingsLine(nil, currentKey: "SHA256:k"))
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(K(S(answer: .installed)), currentKey: "SHA256:k"), "Key installed on this Mac")
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(K(S(answer: .alreadyThere)), currentKey: "SHA256:k"), "Key installed on this Mac")
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(K(S(answer: .installed, remoteLoginOn: false)), currentKey: "SHA256:k"),
                        "Key installed on this Mac. This Mac's SSH port is not listening (turn on Remote Login).")
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(S(answer: .installed, tmuxPresent: false)),
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(K(S(answer: .installed, tmuxPresent: false)), currentKey: "SHA256:k"),
                        "Key installed on this Mac. tmux is not installed.")
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(S(answer: .refused, reason: "the key type is not known")),
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(K(S(answer: .refused, reason: "the key type is not known")), currentKey: "SHA256:k"),
                        "The Mac did not add the key: the key type is not known.")
     }
 
@@ -148,6 +149,10 @@ final class TerminalKeyByHostTests: XCTestCase {
         let s = try store()
         TerminalKeyByHost.live = .init(macID: "OTHER", controller: ch)
         defer { TerminalKeyByHost.live = nil }
+        // the request obeys the app lock before either path, so the app is open here.
+        let access = AppAccess.state
+        AppAccess.set(.open)
+        defer { AppAccess.set(access) }
         let other = expectation(description: "other")
         TerminalKeyByHost.ask(macID: "M1", store: s) { XCTAssertEqual($0, .noSession); other.fulfill() }
         wait(for: [other], timeout: 2)
@@ -157,10 +162,11 @@ final class TerminalKeyByHostTests: XCTestCase {
         let done = expectation(description: "done")
         TerminalKeyByHost.ask(macID: "M1", store: s) { _ in done.fulfill() }
         wait(for: [done], timeout: 5)
-        let line = try TerminalKeys.phoneKey().authorizedKeysLine(comment: "duo-desktop")
+        let line = try TerminalKeys.phoneKey().authorizedKeysLine(comment: TerminalKeys.comment) // the named label
         XCTAssertEqual(ch.sentLines, [line])
         XCTAssertFalse(line.contains("\n"))
-        XCTAssertEqual(TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: "M1")),
+        XCTAssertEqual(TerminalKeyByHost.settingsLine(TerminalKeyByHost.states.state(for: "M1"),
+                                                      currentKey: try TerminalKeys.phoneKey().fingerprint),
                        "Key installed on this Mac. tmux is not installed.")
         XCTAssertEqual(s.entry("M1")?.sshUser, "someone")
     }

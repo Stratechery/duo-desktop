@@ -529,7 +529,7 @@ struct AddComputerSheet: View {
                 Text(isPC ? PCTerminalRows.footer : Self.terminalSignInFooter)
             }
             if signIn == .phoneKey, let k = try? TerminalKeys.phoneKey() {
-                PhoneKeySection(line: k.authorizedKeysLine(comment: "duo-desktop"))
+                PhoneKeySection(line: k.authorizedKeysLine(comment: TerminalKeys.comment))
             }
         }
         #endif
@@ -554,7 +554,7 @@ struct AddComputerSheet: View {
             steps = ["Asking Glass Act Host for Duo Desktop to add this iPhone’s key…"]
             let typed = t(user)
             // The sheet gets the key added itself: over the running session, or a short link opened for this.
-            TerminalKeyByHost.askOpening(entry: e, store: store, identity: identity,
+            TerminalKeyByHost.askOpening(entry: e, store: store, identity: identity, liveLockNotice: true,
                                          asking: { steps.append("Glass Act Host for Duo Desktop is asking on the Mac: approve it there.") }) { o in
                 steps.append(contentsOf: Self.hostSteps(o, typed: typed))
                 steps.append("Signing in as \(typed)…")
@@ -694,7 +694,7 @@ struct AddComputerSheet: View {
             }
             // Once Sign In With is This iPhone's Key the fields already show the key; never two copies.
             if signIn != .phoneKey, let k = try? TerminalKeys.phoneKey() {
-                PhoneKeySection(line: k.authorizedKeysLine(comment: "duo-desktop"))
+                PhoneKeySection(line: k.authorizedKeysLine(comment: TerminalKeys.comment))
             }
         }
         #endif

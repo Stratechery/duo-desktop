@@ -330,3 +330,65 @@ final class HorizontalClearSnapshotTests: XCTestCase {
         return image
     }
 }
+
+/// Dvorak: our keyboard rendered on the Duo's open screen, sideways (951 x 669, keyboard up), and on a normal
+/// iPhone upright (402 wide, portrait sizes), into `DUO_SNAPSHOT_DIR`/dvorak-m5/. The QWERTY sideways picture here
+/// uses no M5 code, so the same render made before M5 can be compared pixel for pixel. Only when
+/// `TEST_RUNNER_DUO_SNAPSHOT_DIR` is set.
+@MainActor
+enum OwnKeyboardRender {
+    static func image<V: View>(_ view: V, size: CGSize, scheme: UIUserInterfaceStyle) throws -> UIImage {
+        let host = UIHostingController(rootView: view.frame(width: size.width, height: size.height).ignoresSafeArea())
+        host.safeAreaRegions = []
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.windowLevel = .alert + 1
+        window.overrideUserInterfaceStyle = scheme
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+        host.view.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            host.view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: true)
+        }
+        window.isHidden = true
+        return image
+    }
+
+    /// The open Duo's screen sideways with the keyboard up, on a plain grey picture (no Mac screen in it).
+    static func sideways(_ kb: TouchKeyboardModel, parts: SessionParts, scheme: UIUserInterfaceStyle) throws -> UIImage {
+        let size = CGSize(width: 951, height: 669)
+        let layout = HorizontalLayout(size: size, side: .right)
+        let view = ZStack(alignment: .topLeading) {
+            Color(white: 0.35)
+            HorizontalControls(model: SessionModel.app, parts: parts, keyboard: kb, layout: layout,
+                               typing: .constant(true))
+        }
+        return try image(view, size: size, scheme: scheme)
+    }
+
+    static func write(_ image: UIImage, _ name: String) throws {
+        let dir = try XCTUnwrap(ProcessInfo.processInfo.environment["DUO_SNAPSHOT_DIR"]) + "/dvorak-m5/"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try XCTUnwrap(image.pngData()).write(to: URL(fileURLWithPath: dir + name + ".png"))
+    }
+}
+
+@MainActor
+final class OwnKeyboardQwertySnapshotTests: XCTestCase {
+    /// QWERTY sideways, keyboard up, light: written as `qwerty-sideways-light-<DUO_SNAPSHOT_TAG>.png` ("before" on
+    /// the parent, "after" with M5), the model made with nothing stored (QWERTY).
+    func testRenderQwertySideways() throws {
+        guard ProcessInfo.processInfo.environment["DUO_SNAPSHOT_DIR"] != nil else {
+            throw XCTSkip("set TEST_RUNNER_DUO_SNAPSHOT_DIR to render")
+        }
+        let tag = ProcessInfo.processInfo.environment["DUO_SNAPSHOT_TAG"] ?? "after"
+        let parts = SessionParts(sink: Recorder())
+        let kb = TouchKeyboardModel(engine: parts.keyboard.engine)
+        try OwnKeyboardRender.write(try OwnKeyboardRender.sideways(kb, parts: parts, scheme: .light),
+                                    "qwerty-sideways-light-\(tag)")
+    }
+}

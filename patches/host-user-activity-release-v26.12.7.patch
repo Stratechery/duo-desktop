@@ -1,0 +1,206 @@
+diff --git a/Sources/GlassActShare/DisplayAwakeAssertion.swift b/Sources/GlassActShare/DisplayAwakeAssertion.swift
+index 5121b07..986963a 100644
+--- a/Sources/GlassActShare/DisplayAwakeAssertion.swift
++++ b/Sources/GlassActShare/DisplayAwakeAssertion.swift
+@@ -7,6 +7,8 @@ import IOKit.pwr_mgt
+ public final class DisplayAwakeAssertion {
+     private let reason: String
+     private var assertionID: IOPMAssertionID = 0
++    /// Duo Desktop build: the wake declaration is kept and released with the hold.
++    private var activity = UserActivityHold()
+ 
+     public init(reason: String = "Glass Act viewer connected") {
+         self.reason = reason
+@@ -22,15 +24,17 @@ public final class DisplayAwakeAssertion {
+     /// releases the assertion when false.
+     public func setHeld(_ hold: Bool) {
+         if hold {
+-            var activity: IOPMAssertionID = 0
+-            IOPMAssertionDeclareUserActivity(reason as CFString, kIOPMUserActiveLocal, &activity)
++            activity.declare(reason)
+             guard assertionID == 0 else { return }
+             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                         IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                         reason as CFString, &assertionID)
+-        } else if assertionID != 0 {
+-            IOPMAssertionRelease(assertionID)
+-            assertionID = 0
++        } else {
++            activity.release()
++            if assertionID != 0 {
++                IOPMAssertionRelease(assertionID)
++                assertionID = 0
++            }
+         }
+     }
+ }
+diff --git a/Sources/GlassActShare/HostShareServer.swift b/Sources/GlassActShare/HostShareServer.swift
+index 0a38cc3..96d4012 100644
+--- a/Sources/GlassActShare/HostShareServer.swift
++++ b/Sources/GlassActShare/HostShareServer.swift
+@@ -289,6 +289,8 @@ public final class HostShareServer: @unchecked Sendable {
+     private var pendingLock: DispatchWorkItem?
+     private var unlockRecheckWork: DispatchWorkItem?
+     private var defaultDisplayRetries = 0
++    /// Duo Desktop build: the display-wake retries' one declaration, released when they end.
++    private var retryActivity = UserActivityHold()
+     private var endedHere = false
+     private var viewerSessionLive = false
+     private var lockedWhenViewerArrived = false
+@@ -480,6 +482,7 @@ public final class HostShareServer: @unchecked Sendable {
+         pendingLock?.cancel()
+         pendingLock = nil
+         cancelPendingUnlock()
++        retryActivity.release()
+         if options.capabilities.contains(.textFocus) { textFocusWatch.sessionEnded() }
+         unlockRecheckWork?.cancel()
+         unlockRecheckWork = nil
+@@ -882,14 +885,16 @@ public final class HostShareServer: @unchecked Sendable {
+     private func beginCapture() {
+         pendingCaptureStop?.cancel()
+         pendingCaptureStop = nil
+-        guard !isRunning else { return }
++        guard !isRunning else { retryActivity.release(); return }
+         if options.requireScreenRecordingPreflight, !CGPreflightScreenCaptureAccess() {
++            retryActivity.release()
+             emitStatus("can't capture: Screen Recording is off")
+             phase = .needsScreenRecording
+             onPermissionProblem()
+             return
+         }
+         if let preferredFilter {
++            retryActivity.release()
+             startCapture(filter: preferredFilter)
+             return
+         }
+@@ -906,7 +911,10 @@ public final class HostShareServer: @unchecked Sendable {
+                 let displayID = display.displayID
+                 let boxed = ShareSendableBox(filter)
+                 DispatchQueue.main.async { [weak self] in
+-                    guard let self, self.captureWanted else { return }
++                    guard let self else { return }
++                    // Duo Desktop build: the display is there, so the wake retries are over.
++                    self.retryActivity.release()
++                    guard self.captureWanted else { return }
+                     self.startCapture(filter: boxed.value, displayID: displayID)
+                 }
+             } catch {
+@@ -917,15 +925,16 @@ public final class HostShareServer: @unchecked Sendable {
+ 
+     private func retryDefaultDisplay(after seconds: Double, reason: String) {
+         DispatchQueue.main.async { [weak self] in
+-            guard let self, !self.isRunning, self.captureWanted else { return }
++            guard let self else { return }
++            guard !self.isRunning, self.captureWanted else { self.retryActivity.release(); return }
+             self.defaultDisplayRetries += 1
+             if self.defaultDisplayRetries == 1 || self.defaultDisplayRetries % 30 == 0 {
+                 self.emitStatus("\(reason) — waking the display, retrying (attempt \(self.defaultDisplayRetries))")
+             }
+-            var activity: IOPMAssertionID = 0
+-            IOPMAssertionDeclareUserActivity("Glass Act host starting" as CFString, kIOPMUserActiveLocal, &activity)
++            self.retryActivity.declare("Glass Act host starting")
+             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+-                guard let self, !self.isRunning, self.captureWanted else { return }
++                guard let self else { return }
++                guard !self.isRunning, self.captureWanted else { self.retryActivity.release(); return }
+                 self.beginCapture()
+             }
+         }
+diff --git a/Sources/GlassActShare/UserActivityHold.swift b/Sources/GlassActShare/UserActivityHold.swift
+new file mode 100644
+index 0000000..0bad180
+--- /dev/null
++++ b/Sources/GlassActShare/UserActivityHold.swift
+@@ -0,0 +1,34 @@
++#if os(macOS)
++import IOKit.pwr_mgt
++
++/// Duo Desktop build: one "user is active" declaration that the Host can
++/// take back. `IOPMAssertionDeclareUserActivity` (wakes a sleeping display,
++/// the same as a key press) leaves a `UserIsActive` assertion behind until
++/// it is released; a fresh id on every call leaked one per viewer connect
++/// and per display-wake retry, and kept the Mac from ever looking idle.
++/// Every declaration here reuses the one id (the system updates that
++/// assertion rather than adding one), and `release()` ends it.
++///
++/// Main thread only (the Host's callers all are).
++public struct UserActivityHold {
++    /// The live assertion's id, or 0 when none is held.
++    public private(set) var id: UInt32 = 0 // an IOPMAssertionID
++
++    public init() {}
++
++    /// Wake the display / reset the idle timer, under `name`.
++    public mutating func declare(_ name: String) {
++        var current = id
++        if IOPMAssertionDeclareUserActivity(name as CFString, kIOPMUserActiveLocal, &current) == kIOReturnSuccess {
++            id = current
++        }
++    }
++
++    /// End the declaration (nothing if none is held).
++    public mutating func release() {
++        guard id != 0 else { return }
++        IOPMAssertionRelease(id)
++        id = 0
++    }
++}
++#endif
+diff --git a/Tests/ShareTests/UserActivityHoldTests.swift b/Tests/ShareTests/UserActivityHoldTests.swift
+new file mode 100644
+index 0000000..c1716fb
+--- /dev/null
++++ b/Tests/ShareTests/UserActivityHoldTests.swift
+@@ -0,0 +1,52 @@
++#if os(macOS)
++import Foundation
++import IOKit.pwr_mgt
++import Testing
++import GlassActShare
++
++/// Duo Desktop build. Against the real power manager: the assertions this
++/// process holds, read the way `pmset -g assertions` reads them.
++@Suite(.serialized) struct UserActivityHoldTests {
++    /// This process's `UserIsActive` assertions named `name`.
++    private func userActiveAssertions(named name: String) -> Int {
++        var byProcess: Unmanaged<CFDictionary>?
++        guard IOPMCopyAssertionsByProcess(&byProcess) == kIOReturnSuccess,
++              let all = byProcess?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return -1 }
++        let mine = all[NSNumber(value: getpid())] ?? []
++        return mine.filter {
++            ($0[kIOPMAssertionTypeKey] as? String) == "UserIsActive"
++                && ($0[kIOPMAssertionNameKey] as? String) == name
++        }.count
++    }
++
++    @Test func declaringAgainKeepsOneAssertionAndReleaseLeavesNone() {
++        let name = "Glass Act test \(UUID().uuidString)"
++        #expect(userActiveAssertions(named: name) == 0)
++        var hold = UserActivityHold()
++        hold.declare(name)
++        #expect(hold.id != 0)
++        hold.declare(name) // a display-wake retry again
++        hold.declare(name)
++        #expect(userActiveAssertions(named: name) == 1)
++        hold.release()
++        #expect(hold.id == 0)
++        #expect(userActiveAssertions(named: name) == 0)
++        hold.release() // harmless when none is held
++    }
++
++    /// A viewer connects (twice, as on a reconnect) and leaves: no
++    /// `UserIsActive` assertion of the Host is left behind.
++    @Test func displayAwakeLeavesNoUserActivityAfterViewerLeaves() {
++        let name = "Glass Act test viewer \(UUID().uuidString)"
++        let awake = DisplayAwakeAssertion(reason: name)
++        #expect(userActiveAssertions(named: name) == 0)
++        awake.setHeld(true)
++        awake.setHeld(true)
++        #expect(awake.isHeld)
++        #expect(userActiveAssertions(named: name) == 1)
++        awake.setHeld(false)
++        #expect(!awake.isHeld)
++        #expect(userActiveAssertions(named: name) == 0)
++    }
++}
++#endif

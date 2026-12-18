@@ -1,0 +1,290 @@
+diff --git a/Sources/GlassActCore/HostEngine.swift b/Sources/GlassActCore/HostEngine.swift
+index 0eb45b5..f9fc7aa 100644
+--- a/Sources/GlassActCore/HostEngine.swift
++++ b/Sources/GlassActCore/HostEngine.swift
+@@ -806,6 +806,8 @@ public final class HostEngine: @unchecked Sendable {
+     /// What the viewer is told about the host (`HostNotice`), kept so a
+     /// viewer that connects while one is in force hears it too.
+     private var hostNotice = HostNotice.none
++    /// Duo Desktop build: SCREEN_LOCK (0x63), following `hostNotice`; sent on connect and on change.
++    private var screenLock = ScreenLock.unlocked
+     /// Last text-focus notice (`TEXT_FOCUS`, 0x64) owned by the engine so
+     /// in-session rebuilds and handshakes stay in sync with the viewer.
+     private var textFocus = WireTextFocus.none
+@@ -857,8 +859,12 @@ public final class HostEngine: @unchecked Sendable {
+     public func setHostNotice(_ code: UInt8) {
+         guard code != hostNotice else { return }
+         hostNotice = code
++        let lock = ScreenLock.forHostNotice(code)
++        let lockChanged = lock != screenLock
++        screenLock = lock
+         guard state == .running else { return }
+         sendControl(.hostNotice(code: code))
++        if lockChanged { sendControl(.screenLock(state: lock)) }
+     }
+ 
+     public func sendSharedWindowClosed() {
+@@ -1249,6 +1255,7 @@ public final class HostEngine: @unchecked Sendable {
+                     }
+                     lastPingUS = nowUS
+                     if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
++                    sendControl(.screenLock(state: screenLock)) // Duo Desktop build: always told on connect
+                     hostDisplayNegotiated = caps & WireCaps.hostDisplaySize != 0
+                     if hostDisplayNegotiated, let d = hostDisplaySize { sendControl(.hostDisplay(width: d.width, height: d.height)) }
+                     if textFocusDirty || textFocus.hasText {
+@@ -1347,7 +1354,7 @@ public final class HostEngine: @unchecked Sendable {
+                                           limitedSinceUS: limitedSinceUS)
+             case let .syncRequest(region, generation):
+                 noteSyncRequest(region: region, generation: generation)
+-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
++            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .screenLock, .textFocus, .unlockState:
+                 break // host-originated / not addressed to the host
+         }
+     }
+diff --git a/Sources/GlassActCore/ViewerEngine.swift b/Sources/GlassActCore/ViewerEngine.swift
+index f34bb6e..1a70518 100644
+--- a/Sources/GlassActCore/ViewerEngine.swift
++++ b/Sources/GlassActCore/ViewerEngine.swift
+@@ -579,7 +579,7 @@ public final class ViewerEngine: @unchecked Sendable {
+             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
+                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
+                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
+-                 .unlockType:
++                 .unlockType, .screenLock: // Duo Desktop build: SCREEN_LOCK is for Duo Desktop's viewers
+                 break // viewer-originated / not addressed to the viewer
+             }
+         }
+diff --git a/Sources/GlassActTransport/HostXPCWire.swift b/Sources/GlassActTransport/HostXPCWire.swift
+index de43270..1d03149 100644
+--- a/Sources/GlassActTransport/HostXPCWire.swift
++++ b/Sources/GlassActTransport/HostXPCWire.swift
+@@ -569,7 +569,7 @@ enum HostXPCWire {
+         // Host-originated messages are strictly disallowed from Service → App.
+         case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope,
+              .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot,
+-             .textFocus, .unlockState:
++             .screenLock, .textFocus, .unlockState:
+             return nil
+         }
+ 
+diff --git a/Sources/GlassActWire/Control.swift b/Sources/GlassActWire/Control.swift
+index 6deadf7..57da4e1 100644
+--- a/Sources/GlassActWire/Control.swift
++++ b/Sources/GlassActWire/Control.swift
+@@ -247,6 +247,19 @@ public enum GeometryMode {
+ 
+ /// §3.5 — control-stream messages (reliable, ordered). TLV framing:
+ /// `{type u8, len varint, body}`.
++/// Duo Desktop build — SCREEN_LOCK (type 0x63) states, host → viewer.
++/// Locked whenever the Host's HOST_NOTICE is not `none` (screen locked, or
++/// this session off the screen), as Duo Desktop's viewers expect.
++public enum ScreenLock {
++    public static let unlocked: UInt8 = 0
++    /// The console session's screen is locked or at the login window.
++    public static let locked: UInt8 = 1
++    /// The SCREEN_LOCK state that goes with a HOST_NOTICE code.
++    public static func forHostNotice(_ code: UInt8) -> UInt8 {
++        code == HostNotice.none ? unlocked : locked
++    }
++}
++
+ /// HOST_NOTICE codes (§3.5).
+ public enum HostNotice {
+     /// Nothing in force: clear what was shown.
+@@ -444,6 +457,9 @@ public enum ControlMessage: Equatable, Sendable {
+     /// Overview snapshots (§4.10) — host → viewer: one display's still
+     /// (`WireDisplaySnapshot`). Type 0x66.
+     case displaySnapshot(WireDisplaySnapshot)
++    /// Duo Desktop build — host → viewer: the console screen is locked or not
++    /// (`ScreenLock`). Sent on connect and on change. Type 0x63.
++    case screenLock(state: UInt8)
+     /// Text focus (§4.10) — host → viewer: where typing goes (`WireTextFocus`).
+     /// Numbers only, never text content. Type 0x64.
+     case textFocus(WireTextFocus)
+@@ -584,6 +600,7 @@ public enum ControlMessage: Equatable, Sendable {
+         case .displayList: 0x60
+         case .displaySelect: 0x61
+         case .displaySelected: 0x62
++        case .screenLock: 0x63
+         case .textFocus: 0x64
+         case .displaySnapshotRequest: 0x65
+         case .displaySnapshot: 0x66
+@@ -821,6 +838,8 @@ public enum ControlMessage: Equatable, Sendable {
+             body.writeU16(s.height)
+             body.writeVarint(UInt32(s.bytes.count))
+             body.writeBytes(s.bytes)
++        case let .screenLock(state):
++            body.writeU8(state)
+         case let .textFocus(f):
+             body.writeU8(f.hasText ? 1 : 0)
+             body.writeU32(UInt32(bitPattern: f.fieldX)); body.writeU32(UInt32(bitPattern: f.fieldY))
+@@ -1043,6 +1062,9 @@ public enum ControlMessage: Equatable, Sendable {
+                 requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
+                 width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
+                 pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
++        case 0x63:
++            guard let state = r.readU8() else { return nil }
++            return .screenLock(state: state)
+         case 0x64:
+             guard let flag = r.readU8(), flag <= 1,
+                   let fx = r.readU32(), let fy = r.readU32(), let fw = r.readU16(), let fh = r.readU16(),
+@@ -1077,7 +1099,7 @@ public enum ControlMessage: Equatable, Sendable {
+     /// Known TLV types. Everything beyond is skipped by the deframer
+     /// using its declared length.
+     public static func isKnownType(_ t: UInt8) -> Bool {
+-        (0x01...0x1F).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
++        (0x01...0x1F).contains(t) || (0x60...0x68).contains(t) // Duo Desktop build: 0x63 SCREEN_LOCK
+     }
+ 
+     public static func isSensitiveType(_ t: UInt8) -> Bool {
+diff --git a/Tests/CoreTests/ScreenLockTests.swift b/Tests/CoreTests/ScreenLockTests.swift
+new file mode 100644
+index 0000000..3137d7a
+--- /dev/null
++++ b/Tests/CoreTests/ScreenLockTests.swift
+@@ -0,0 +1,58 @@
++import Foundation
++import Testing
++@testable import GlassActCore
++import GlassActTestSupport
++import GlassActWire
++
++/// Duo Desktop build: SCREEN_LOCK (0x63), the lock state Duo Desktop's
++/// viewers start their automatic unlock from. It follows the Host's own
++/// lock state (the one behind HOST_NOTICE): told on connect, and on change.
++@Suite struct ScreenLockTests {
++    private func locks(_ capture: CaptureTransport) -> [UInt8] {
++        var d = ControlDeframer()
++        for data in capture.sentControl { d.append(Array(data)) }
++        var states: [UInt8] = []
++        while let event = d.next() {
++            if case let .message(.screenLock(state)) = event { states.append(state) }
++        }
++        return states
++    }
++
++    private func connected(notice: UInt8) -> (HostEngine, CaptureTransport) {
++        let capture = CaptureTransport()
++        let host = HostEngine(width: 256, height: 192, transport: capture)
++        host.setHostNotice(notice)
++        host.start(nowUS: 0)
++        let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0,
++                                             geoWidth: 0, geoHeight: 0, geoScale: 0)
++        host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
++        return (host, capture)
++    }
++
++    /// The same bytes Duo Desktop's viewers read: type 0x63, length 1, state.
++    @Test func wireBytes() {
++        #expect(ControlMessage.screenLock(state: ScreenLock.locked).encoded() == [0x63, 0x01, 0x01])
++        #expect(ControlMessage.screenLock(state: ScreenLock.unlocked).encoded() == [0x63, 0x01, 0x00])
++        #expect(ControlMessage.isKnownType(0x63))
++        var d = ControlDeframer()
++        d.append(ControlMessage.screenLock(state: 1).encoded())
++        #expect(d.next() == .message(.screenLock(state: 1)))
++    }
++
++    /// Every viewer hears the lock state at the handshake, unlocked included.
++    @Test func toldOnConnect() {
++        #expect(locks(connected(notice: HostNotice.none).1) == [ScreenLock.unlocked])
++        #expect(locks(connected(notice: HostNotice.screenLocked).1) == [ScreenLock.locked])
++        #expect(locks(connected(notice: HostNotice.sessionOffScreen).1) == [ScreenLock.locked])
++    }
++
++    /// When the Host reports locked (HOST_NOTICE 2), 0x63 says locked; once
++    /// per change (locked → off screen is still locked: nothing new).
++    @Test func sentWhenTheHostReportsLocked() {
++        let (host, capture) = connected(notice: HostNotice.none)
++        host.setHostNotice(HostNotice.screenLocked)
++        host.setHostNotice(HostNotice.sessionOffScreen)
++        host.setHostNotice(HostNotice.none)
++        #expect(locks(capture) == [ScreenLock.unlocked, ScreenLock.locked, ScreenLock.unlocked])
++    }
++}
+diff --git a/Tests/WireTests/DisplayMessagesTests.swift b/Tests/WireTests/DisplayMessagesTests.swift
+index f1577f0..7e8707f 100644
+--- a/Tests/WireTests/DisplayMessagesTests.swift
++++ b/Tests/WireTests/DisplayMessagesTests.swift
+@@ -34,7 +34,8 @@ import GlassActWire
+     @Test func theTypesAreKnownAndTheBitIs31() {
+         #expect((0x60...0x62).allSatisfy { ControlMessage.isKnownType(UInt8($0)) })
+         #expect(ControlMessage.isKnownType(0x65) && ControlMessage.isKnownType(0x66))
+-        #expect(!ControlMessage.isKnownType(0x5F) && !ControlMessage.isKnownType(0x63)
++        // Duo Desktop build: 0x63 is SCREEN_LOCK (ScreenLockTests).
++        #expect(!ControlMessage.isKnownType(0x5F)
+                 && !ControlMessage.isKnownType(0x69) && !ControlMessage.isKnownType(0x70))
+         #expect(WireCaps.displayList == 1 << 31)
+     }
+diff --git a/Tests/WireTests/TextFocusAndUnlockWireTests.swift b/Tests/WireTests/TextFocusAndUnlockWireTests.swift
+index f60b80a..90fb4d5 100644
+--- a/Tests/WireTests/TextFocusAndUnlockWireTests.swift
++++ b/Tests/WireTests/TextFocusAndUnlockWireTests.swift
+@@ -3,7 +3,7 @@ import GlassActWire
+ 
+ /// Wire tests for TEXT_FOCUS (0x64) and remote unlock (0x67 UNLOCK_TYPE,
+ /// 0x68 UNLOCK_STATE), `SecretBytes` redaction/wiping, `TLVDeframer` scrubbing,
+-/// and confirming reserved 0x63 stays skipped.
++/// and (Duo Desktop build) SCREEN_LOCK 0x63.
+ @Suite struct TextFocusAndUnlockWireTests {
+     @Test func textFocusRoundTripAndCarriesNoStrings() {
+         let f = WireTextFocus(hasText: true, fieldX: -1900, fieldY: 118, fieldW: 656, fieldH: 384,
+@@ -12,7 +12,7 @@ import GlassActWire
+         let none = ControlMessage.textFocus(.none)
+         #expect(msg.tlvType == 0x64)
+         #expect(ControlMessage.isKnownType(0x64))
+-        #expect(!ControlMessage.isKnownType(0x63), "0x63 stays reserved; Glass Act uses 0x1D HOST_NOTICE")
++        #expect(ControlMessage.isKnownType(0x63), "Duo Desktop build: 0x63 is SCREEN_LOCK")
+ 
+         var d = ControlDeframer()
+         d.append(msg.encoded())
+@@ -45,12 +45,13 @@ import GlassActWire
+         #expect(d2.next() == nil && d2.isMalformed)
+     }
+ 
+-    @Test func reserved0x63IsSkippedCleanly() {
++    /// Duo Desktop build: 0x63 is SCREEN_LOCK, sent beside HOST_NOTICE.
++    @Test func screenLock0x63Decodes() {
+         let after = ControlMessage.hostNotice(code: HostNotice.screenLocked)
+         var d = ControlDeframer()
+         d.append([0x63, 0x01, 0x01])
+         d.append(after.encoded())
+-        #expect(d.next() == .skippedUnknown(type: 0x63))
++        #expect(d.next() == .message(.screenLock(state: ScreenLock.locked)))
+         #expect(d.next() == .message(after))
+         #expect(!d.isMalformed)
+     }
+diff --git a/Tests/WireTests/WireCompatSamples.swift b/Tests/WireTests/WireCompatSamples.swift
+index 65ca384..1aaf7f3 100644
+--- a/Tests/WireTests/WireCompatSamples.swift
++++ b/Tests/WireTests/WireCompatSamples.swift
+@@ -38,6 +38,7 @@ enum WireCompatSamples {
+         .hostDisplay(width: 5120, height: 2880),
+         // display choice (0x60–0x62), text focus (0x64), overview snapshots (0x65–0x66), and remote unlock (0x67–0x68):
+         // as Duo Desktop's builds encode them
++        .screenLock(state: ScreenLock.locked), // Duo Desktop build: SCREEN_LOCK 0x63
+         .displayList(displays: [WireDisplay(displayID: 1, name: "Studio", x: -1, y: 0, width: 2560, height: 1440,
+                                             pixelsPerPoint100: 200, rotation: 0, isMain: true, isShown: true,
+                                             thumbFormat: 1, thumbWidth: 2, thumbHeight: 1, thumb: [7])]),
+diff --git a/Tests/WireTests/WireCompatTests.swift b/Tests/WireTests/WireCompatTests.swift
+index 589fe8e..e47ad6e 100644
+--- a/Tests/WireTests/WireCompatTests.swift
++++ b/Tests/WireTests/WireCompatTests.swift
+@@ -42,7 +42,8 @@ import GlassActWire
+         "1e0101",
+         "1f040014400b",
+         // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
+-        // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
++        // (github.com/Stratechery/duo-desktop); 0x63 SCREEN_LOCK is the Duo Desktop build's (beside 0x1D HOST_NOTICE)
++        "630101",
+         "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
+         "610d0300000001f6ffffff14000000",
+         "622203000000000300000080f8ffff0000000080073804000f700801f6ffffff14000000",
+@@ -76,7 +77,7 @@ import GlassActWire
+     @Test func everyTypeIsPinned() {
+         #expect(WireCompatSamples.control.count == Self.control.count)
+         #expect(Set(Self.control.map { Self.bytes($0)[0] })
+-                == Set(UInt8(0x01)...UInt8(0x1F)).union(0x60...0x62).union(0x64...0x68),
++                == Set(UInt8(0x01)...UInt8(0x1F)).union(0x60...0x68), // Duo Desktop build: 0x63 too
+                 "a control type without a fixture; add one")
+         #expect(WireCompatSamples.video.count == Self.video.count)
+     }

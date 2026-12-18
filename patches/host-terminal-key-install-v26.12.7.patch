@@ -1,0 +1,1427 @@
+diff --git a/Apps/Host/HostController.swift b/Apps/Host/HostController.swift
+index 3c1d104..3f16f1d 100644
+--- a/Apps/Host/HostController.swift
++++ b/Apps/Host/HostController.swift
+@@ -178,6 +178,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
+         server.canRemoteUnlockPeer = { [weak self] peer in
+             self?.canRemoteUnlock(peer: peer) ?? false
+         }
++        // Duo Desktop build (terminal key): only an approved person's viewer with control.
++        let viewersForKeys = authorizedViewers
++        server.sshKeyRefusalForPeer = { peer in viewersForKeys.sshKeyRefusal(for: peer) }
+         server.onPeerConnected = { [weak self] peer, remoteAddress, _ in
+             guard let self else { return }
+             self.authorizedViewers.noteSeen(peer.fingerprint, kind: peer.isAgent ? .agent : .viewer,
+diff --git a/Sources/GlassActCore/HostEngine.swift b/Sources/GlassActCore/HostEngine.swift
+index f9fc7aa..fc4696b 100644
+--- a/Sources/GlassActCore/HostEngine.swift
++++ b/Sources/GlassActCore/HostEngine.swift
+@@ -781,6 +781,16 @@ public final class HostEngine: @unchecked Sendable {
+     /// Remote unlock (§4.10): UNLOCK_TYPE — UTF-8 password bytes in a
+     /// non-COW, `memset_s`-wiped `SecretBytes` owner. Never log.
+     public var onUnlockType: ((SecretBytes) -> Void)?
++    /// Duo Desktop build (terminal key): TERMINAL_KEY_INSTALL — the viewer asks
++    /// that this OpenSSH public key line be added for the Host's account. Only
++    /// after the handshake (`waitsForHandshake`). The app checks, installs and
++    /// answers with `sendTerminalKeyResult`. Unset = never answered (as an older Host).
++    public var onTerminalKeyInstall: ((_ requestID: UInt32, _ keyLine: String) -> Void)?
++    /// Duo Desktop build (terminal key): answer one TERMINAL_KEY_INSTALL.
++    public func sendTerminalKeyResult(_ result: WireTerminalKeyResult) {
++        guard state == .running else { return }
++        sendControl(.terminalKeyResult(result))
++    }
+     /// Whether this engine is in `.running` state (the Host skips Accessibility
+     /// focus queries otherwise).
+     public var isRunning: Bool { state == .running }
+@@ -1327,6 +1337,8 @@ public final class HostEngine: @unchecked Sendable {
+                     break
+                 }
+                 onUnlockType?(password)
++            case let .terminalKeyInstall(requestID, keyLine): // Duo Desktop build (terminal key)
++                onTerminalKeyInstall?(requestID, keyLine)
+             case let .windowControl(action, width, height):
+                 onWindowControl?(action, width, height)
+             case let .viewerLog(name, offset, total, data):
+@@ -1354,7 +1366,8 @@ public final class HostEngine: @unchecked Sendable {
+                                           limitedSinceUS: limitedSinceUS)
+             case let .syncRequest(region, generation):
+                 noteSyncRequest(region: region, generation: generation)
+-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .screenLock, .textFocus, .unlockState:
++            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .screenLock, .textFocus, .unlockState,
++                 .terminalKeyResult:
+                 break // host-originated / not addressed to the host
+         }
+     }
+@@ -1422,7 +1435,7 @@ public final class HostEngine: @unchecked Sendable {
+             return k != 3 && k != 6 // mouse-up, key-up
+         case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
+              .agentState, .resize, .displaySelect, .displaySnapshotRequest,
+-             .viewerLog, .unlockType:
++             .viewerLog, .unlockType, .terminalKeyInstall:
+             return true
+         default:
+             return false
+diff --git a/Sources/GlassActCore/TerminalKeyInstall.swift b/Sources/GlassActCore/TerminalKeyInstall.swift
+new file mode 100644
+index 0000000..617acac
+--- /dev/null
++++ b/Sources/GlassActCore/TerminalKeyInstall.swift
+@@ -0,0 +1,292 @@
++// Duo Desktop build (terminal key). The Host side of TERMINAL_KEY_INSTALL:
++// check one OpenSSH public key line strictly and append it to
++// `<home>/.ssh/authorized_keys` of the account running the Host. It never
++// removes or rewrites a line, never touches another account and never runs
++// anything. Pure file work on a given home folder, so tests drive it against
++// a made-up one.
++
++public import Foundation
++public import GlassActWire
++import CryptoKit
++#if os(macOS)
++import Darwin
++#endif
++
++public enum TerminalKeyLine {
++    /// Key types accepted (the first field of the line).
++    public static let knownTypes: Set<String> = [
++        "ssh-ed25519", "ssh-rsa",
++        "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
++        "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
++    ]
++
++    /// A checked line: its type, key text (base64) and the decoded key.
++    public struct Parsed: Equatable, Sendable {
++        public var type: String
++        public var base64: String
++        public var blob: Data
++        /// The normalised line written to the file: `type base64[ comment]`.
++        public var line: String
++        /// `SHA256:…` as `ssh-keygen -l` prints it.
++        public var fingerprint: String {
++            "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
++        }
++    }
++
++    /// Checks one line. Returns the parsed key, or a plain reason it was refused.
++    /// Accepted: `type base64` or `type base64 comment`, single spaces, a known
++    /// type, a base64 body that decodes and names the same type inside, a
++    /// comment of plain characters, at most `ControlMessage.maxTerminalKeyLineBytes`.
++    /// Refused: anything else, including options, quotes, tabs, line ends and
++    /// leading or trailing spaces.
++    public static func check(_ line: String) -> Result<Parsed, Refusal> {
++        let bytes = Array(line.utf8)
++        guard !bytes.isEmpty else { return .failure(Refusal("the key line is empty")) }
++        guard bytes.count <= ControlMessage.maxTerminalKeyLineBytes else {
++            return .failure(Refusal("the key line is too long"))
++        }
++        // Printable ASCII and single spaces only: no line ends, tabs, NULs,
++        // quotes or backslashes (nothing a shell or sshd option could use).
++        for b in bytes {
++            if b == 0x0A || b == 0x0D { return .failure(Refusal("the key line has a line break")) }
++            if b == 0x22 || b == 0x27 || b == 0x60 || b == 0x5C {
++                return .failure(Refusal("the key line has quotes or a backslash"))
++            }
++            if b < 0x20 || b > 0x7E { return .failure(Refusal("the key line has characters that are not allowed")) }
++        }
++        let fields = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
++        guard !fields.contains(where: \.isEmpty) else {
++            return .failure(Refusal("the key line has extra spaces"))
++        }
++        guard knownTypes.contains(fields[0]) else {
++            return .failure(Refusal("the key type is not known (options are not accepted)"))
++        }
++        guard fields.count == 2 || fields.count == 3 else {
++            return .failure(Refusal("the key line is not one key (type, key, optional name)"))
++        }
++        let type = fields[0], body = fields[1]
++        guard body.utf8.allSatisfy({ isBase64Byte($0) }), body.utf8.count % 4 == 0,
++              let blob = Data(base64Encoded: body), blob.count >= 4 + type.utf8.count else {
++            return .failure(Refusal("the key is not valid base64"))
++        }
++        // The blob starts with the same type: uint32 length + name.
++        let n = Int(blob[blob.startIndex]) << 24 | Int(blob[blob.startIndex + 1]) << 16
++            | Int(blob[blob.startIndex + 2]) << 8 | Int(blob[blob.startIndex + 3])
++        guard n == type.utf8.count,
++              blob.subdata(in: blob.startIndex + 4 ..< blob.startIndex + 4 + n) == Data(type.utf8) else {
++            return .failure(Refusal("the key does not match its type"))
++        }
++        // Then at least one more field: a length that fits, and some key bytes.
++        let rest = blob.startIndex + 4 + n
++        guard blob.endIndex - rest >= 5 else { return .failure(Refusal("the key is incomplete")) }
++        let m = Int(blob[rest]) << 24 | Int(blob[rest + 1]) << 16 | Int(blob[rest + 2]) << 8 | Int(blob[rest + 3])
++        guard m > 0, m <= blob.endIndex - rest - 4 else { return .failure(Refusal("the key is incomplete")) }
++        if fields.count == 3 {
++            guard fields[2].utf8.allSatisfy({ isCommentByte($0) }) else {
++                return .failure(Refusal("the key name has characters that are not allowed"))
++            }
++        }
++        return .success(Parsed(type: type, base64: body, blob: blob, line: fields.joined(separator: " ")))
++    }
++
++    public struct Refusal: Error, Equatable, Sendable {
++        public var reason: String
++        public init(_ reason: String) { self.reason = reason }
++    }
++
++    private static func isBase64Byte(_ b: UInt8) -> Bool {
++        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
++            || b == 0x2B || b == 0x2F || b == 0x3D
++    }
++
++    private static func isCommentByte(_ b: UInt8) -> Bool {
++        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
++            || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x40 || b == 0x3A || b == 0x2B
++    }
++
++    /// True when `fileText` already holds this key (same type and key text,
++    /// whatever the comment or options in front of it).
++    public static func alreadyPresent(_ key: Parsed, in fileText: String) -> Bool {
++        for raw in fileText.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
++            let fields = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
++            guard let i = fields.firstIndex(where: { knownTypes.contains($0) }), i + 1 < fields.count else { continue }
++            if fields[i] == key.type && fields[i + 1] == key.base64 { return true }
++        }
++        return false
++    }
++}
++
++extension TerminalKeyLine {
++    /// Duo Desktop build (other Duo keys, new-phone M2): how many key lines in `fileText` other than `key` carry a
++    /// Duo Desktop label. A line counts only when it is exactly `type base64 comment` (single spaces, a known type,
++    /// nothing in front: lines with options, blank lines and `#` lines do not count) and its comment is a Duo
++    /// Desktop label by `DuoKeyLabel.parse` (exact, never a substring). Lines holding `key` itself (same type and
++    /// key text, whatever the comment) are this device's and are not counted.
++    public static func otherDuoKeyCount(excluding key: Parsed, in fileText: String) -> Int {
++        var n = 0
++        // "\r\n" is one Character in Swift, so it is named too (a file saved with Windows line ends).
++        for raw in fileText.split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
++            let fields = raw.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
++            guard fields.count == 3, knownTypes.contains(fields[0]), !fields[1].isEmpty,
++                  DuoKeyLabel.parse(fields[2]) != nil else { continue }
++            if fields[0] == key.type && fields[1] == key.base64 { continue }
++            n += 1
++        }
++        return n
++    }
++}
++
++/// Appends a checked key to `<home>/.ssh/authorized_keys`.
++public struct TerminalKeyInstaller: Sendable {
++    public enum Outcome: Equatable, Sendable {
++        case installed(fingerprint: String)
++        case alreadyThere(fingerprint: String)
++        case refused(reason: String)
++    }
++
++    public var home: URL
++
++    public init(home: URL) { self.home = home }
++
++    #if os(macOS)
++    /// The account running this process.
++    public static func forCurrentUser() -> TerminalKeyInstaller {
++        TerminalKeyInstaller(home: FileManager.default.homeDirectoryForCurrentUser)
++    }
++    #endif
++
++    public func install(_ line: String) -> Outcome { installCounting(line).outcome }
++
++    /// Duo Desktop build (other Duo keys): `install`, plus, when the key was added or was already there, how many
++    /// other Duo Desktop key lines the file held (`TerminalKeyLine.otherDuoKeyCount`, over the bytes read before the
++    /// append, which the append leaves as they were). nil when refused. The write is the same as `install`'s.
++    public func installCounting(_ line: String) -> (outcome: Outcome, otherDuoKeys: Int?) {
++        let key: TerminalKeyLine.Parsed
++        switch TerminalKeyLine.check(line) {
++        case let .success(k): key = k
++        case let .failure(r): return (.refused(reason: r.reason), nil)
++        }
++        let (outcome, read) = append(key)
++        switch outcome {
++        case .installed, .alreadyThere:
++            return (outcome, TerminalKeyLine.otherDuoKeyCount(excluding: key, in: String(decoding: read, as: UTF8.self)))
++        case .refused:
++            return (outcome, nil)
++        }
++    }
++
++    private func append(_ key: TerminalKeyLine.Parsed) -> (Outcome, read: Data) {
++        let fm = FileManager.default
++        let ssh = home.appendingPathComponent(".ssh", isDirectory: true)
++        let file = ssh.appendingPathComponent("authorized_keys")
++        var isDir: ObjCBool = false
++        if fm.fileExists(atPath: ssh.path, isDirectory: &isDir) {
++            guard isDir.boolValue else { return (.refused(reason: "~/.ssh is not a folder"), Data()) }
++        } else {
++            do {
++                try fm.createDirectory(at: ssh, withIntermediateDirectories: false,
++                                       attributes: [.posixPermissions: 0o700])
++            } catch {
++                return (.refused(reason: "could not make ~/.ssh"), Data())
++            }
++        }
++        // Never follow a link at the file itself.
++        if let type = try? fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType,
++           type != .typeRegular {
++            return (.refused(reason: "~/.ssh/authorized_keys is not a plain file"), Data())
++        }
++        let existing: Data
++        if fm.fileExists(atPath: file.path) {
++            guard let d = fm.contents(atPath: file.path) else {
++                return (.refused(reason: "could not read ~/.ssh/authorized_keys"), Data())
++            }
++            existing = d
++        } else {
++            existing = Data()
++            guard fm.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
++                return (.refused(reason: "could not make ~/.ssh/authorized_keys"), Data())
++            }
++        }
++        if TerminalKeyLine.alreadyPresent(key, in: String(decoding: existing, as: UTF8.self)) {
++            return (.alreadyThere(fingerprint: key.fingerprint), existing)
++        }
++        var add = Data()
++        if let last = existing.last, last != 0x0A { add.append(0x0A) }
++        add.append(contentsOf: Array(key.line.utf8))
++        add.append(0x0A)
++        // Append only: every byte already there stays as it was.
++        guard let h = try? FileHandle(forWritingTo: file) else {
++            return (.refused(reason: "could not open ~/.ssh/authorized_keys"), Data())
++        }
++        defer { try? h.close() }
++        do {
++            try h.seekToEnd()
++            try h.write(contentsOf: add)
++        } catch {
++            return (.refused(reason: "could not write ~/.ssh/authorized_keys"), Data())
++        }
++        return (.installed(fingerprint: key.fingerprint), existing)
++    }
++}
++
++/// What the app needs to know besides the key: is the SSH port listening, is tmux here.
++public enum TerminalKeyMacState {
++    /// Usual places tmux is installed (Homebrew on Apple silicon and Intel,
++    /// MacPorts, the system).
++    public static let tmuxPaths = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/opt/local/bin/tmux",
++                                   "/usr/bin/tmux"]
++
++    public static func tmuxPresent(paths: [String] = tmuxPaths) -> Bool {
++        paths.contains { FileManager.default.isExecutableFile(atPath: $0) }
++    }
++
++    /// True when something accepts a TCP connection on 127.0.0.1:`port`
++    /// (Remote Login listens on 22). Only connects and closes; sends nothing.
++    public static func listening(port: UInt16 = 22) -> Bool {
++        #if os(macOS)
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        var addr = sockaddr_in()
++        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        addr.sin_family = sa_family_t(AF_INET)
++        addr.sin_port = port.bigEndian
++        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
++        let r = withUnsafePointer(to: &addr) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++            }
++        }
++        return r == 0
++        #else
++        return false
++        #endif
++    }
++
++    /// The answer to one request, from an installer outcome.
++    /// `otherDuoKeys` (Duo Desktop build, other Duo keys): sent only with installed / already there.
++    public static func result(requestID: UInt32, outcome: TerminalKeyInstaller.Outcome, userName: String,
++                              remoteLoginOn: Bool, tmuxPresent: Bool, otherDuoKeys: Int? = nil) -> WireTerminalKeyResult {
++        let other = otherDuoKeys.map { UInt16(clamping: max(0, $0)) }
++        return switch outcome {
++        case .installed:
++            WireTerminalKeyResult(requestID: requestID, status: .installed, remoteLoginOn: remoteLoginOn,
++                                  tmuxPresent: tmuxPresent, userName: userName, otherDuoKeys: other)
++        case .alreadyThere:
++            WireTerminalKeyResult(requestID: requestID, status: .alreadyThere, remoteLoginOn: remoteLoginOn,
++                                  tmuxPresent: tmuxPresent, userName: userName, otherDuoKeys: other)
++        case let .refused(reason):
++            WireTerminalKeyResult(requestID: requestID, status: .refused, remoteLoginOn: remoteLoginOn,
++                                  tmuxPresent: tmuxPresent, userName: userName, reason: reason)
++        }
++    }
++
++    /// One log line, never the key body.
++    public static func logLine(_ outcome: TerminalKeyInstaller.Outcome, viewer: String) -> String {
++        switch outcome {
++        case let .installed(fp): "terminal key \(fp) installed for viewer \"\(viewer)\""
++        case let .alreadyThere(fp): "terminal key \(fp) already there for viewer \"\(viewer)\""
++        case let .refused(reason): "terminal key refused for viewer \"\(viewer)\": \(reason)"
++        }
++    }
++}
+diff --git a/Sources/GlassActCore/ViewerEngine.swift b/Sources/GlassActCore/ViewerEngine.swift
+index 1a70518..37a836d 100644
+--- a/Sources/GlassActCore/ViewerEngine.swift
++++ b/Sources/GlassActCore/ViewerEngine.swift
+@@ -579,7 +579,8 @@ public final class ViewerEngine: @unchecked Sendable {
+             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
+                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
+                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
+-                 .unlockType, .screenLock: // Duo Desktop build: SCREEN_LOCK is for Duo Desktop's viewers
++                 .unlockType, .screenLock,
++                 .terminalKeyInstall, .terminalKeyResult: // Duo Desktop build: SCREEN_LOCK is for Duo Desktop's viewers
+                 break // viewer-originated / not addressed to the viewer
+             }
+         }
+diff --git a/Sources/GlassActShare/HostShareServer.swift b/Sources/GlassActShare/HostShareServer.swift
+index bb0f62f..0c7c74e 100644
+--- a/Sources/GlassActShare/HostShareServer.swift
++++ b/Sources/GlassActShare/HostShareServer.swift
+@@ -167,6 +167,9 @@ public final class HostShareServer: @unchecked Sendable {
+     public var isAgentPeer: ((QUICTransport.PeerCertificate) -> Bool)?
+     /// Any thread: re-evaluates whether `peer` is currently eligible for remote unlock.
+     public var canRemoteUnlockPeer: ((QUICTransport.PeerCertificate?) -> Bool)?
++    /// Duo Desktop build (terminal key): any thread. Why the viewer that presented `peer` may not
++    /// add an SSH key for this account (TERMINAL_KEY_INSTALL), or nil to allow. Unset = always refused.
++    public var sshKeyRefusalForPeer: (@Sendable (QUICTransport.PeerCertificate?) -> String?)?
+     /// Main thread: notified after an admitted peer transitions to `.ready`.
+     public var onPeerConnected: ((_ peer: QUICTransport.PeerCertificate, _ remoteAddress: String, _ isAgent: Bool) -> Void)?
+     /// `encodeQueue`: notified when the viewer sends `VIEWER_INFO` (device name).
+@@ -1670,6 +1673,22 @@ public final class HostShareServer: @unchecked Sendable {
+                 }
+             }
+         }
++        // Duo Desktop build (terminal key): the engine reads only bytes its own transport delivered
++        // (HostControlDelivery), so the asking viewer is that transport's peer, never whoever is current.
++        engine.onTerminalKeyInstall = { [weak self, weak engine, weak transport] requestID, keyLine in
++            guard let self, let transport else { return }
++            let handler = HostTerminalKeyHandler(
++                refusal: self.sshKeyRefusalForPeer ?? { _ in "this Mac does not accept SSH keys" },
++                installer: TerminalKeyInstaller.forCurrentUser(), userName: NSUserName())
++            let peer = transport.peerCertificate
++            let agentDriving = self.agentAccess.isAgentDriving(for: ObjectIdentifier(transport))
++            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
++                let (result, line) = handler.answer(requestID: requestID, keyLine: keyLine, peer: peer,
++                                                    agentDriving: agentDriving)
++                DispatchQueue.main.async { self?.emitStatus(line) }
++                self?.encodeQueue.async { engine?.sendTerminalKeyResult(result) }
++            }
++        }
+         if options.capabilities.contains(.viewerLogs) {
+             engine.onViewerLog = { [weak self] name, offset, total, data in
+                 guard let self, self.agentAccess.matches(transportID: tid) else { return }
+diff --git a/Sources/GlassActShare/HostTerminalKey.swift b/Sources/GlassActShare/HostTerminalKey.swift
+new file mode 100644
+index 0000000..6116d5a
+--- /dev/null
++++ b/Sources/GlassActShare/HostTerminalKey.swift
+@@ -0,0 +1,49 @@
++// Duo Desktop build (terminal key): TERMINAL_KEY_INSTALL on the Host app side.
++// The sandboxed HostNetworkService only parses the message and passes it over
++// the typed XPC bridge; the permission check and the `authorized_keys` write
++// happen here, in the Host app, for the account running it. The line is
++// checked strictly and appended; nothing is removed, no other account is
++// touched, nothing from the request is run. One log line per request:
++// fingerprint and viewer key, never the key line.
++
++import Foundation
++public import GlassActCore
++public import GlassActTransport
++public import GlassActWire
++
++/// What one request needs from the Host, so tests can drive it with a made-up
++/// home folder and a made-up permission.
++public struct HostTerminalKeyHandler: Sendable {
++    /// Why the asking viewer may not add a key, or nil to install. Unset on the
++    /// server = every request is refused.
++    public var refusal: @Sendable (QUICTransport.PeerCertificate?) -> String?
++    public var installer: TerminalKeyInstaller
++    public var userName: String
++    public var remoteLoginOn: @Sendable () -> Bool
++    public var tmuxPresent: @Sendable () -> Bool
++
++    public init(refusal: @escaping @Sendable (QUICTransport.PeerCertificate?) -> String?,
++                installer: TerminalKeyInstaller, userName: String,
++                remoteLoginOn: @escaping @Sendable () -> Bool = { TerminalKeyMacState.listening(port: 22) },
++                tmuxPresent: @escaping @Sendable () -> Bool = { TerminalKeyMacState.tmuxPresent() }) {
++        self.refusal = refusal
++        self.installer = installer
++        self.userName = userName
++        self.remoteLoginOn = remoteLoginOn
++        self.tmuxPresent = tmuxPresent
++    }
++
++    /// Checks, installs (append only) and builds the answer, with Part 2's count
++    /// of other Duo Desktop key lines when the key was added or already there.
++    public func answer(requestID: UInt32, keyLine: String, peer: QUICTransport.PeerCertificate?,
++                       agentDriving: Bool = false) -> (result: WireTerminalKeyResult, logLine: String) {
++        let reason = agentDriving ? "an agent cannot add SSH keys" : refusal(peer)
++        let (outcome, other): (TerminalKeyInstaller.Outcome, Int?) = reason.map { (.refused(reason: $0), nil) }
++            ?? installer.installCounting(keyLine)
++        let result = TerminalKeyMacState.result(
++            requestID: requestID, outcome: outcome, userName: userName,
++            remoteLoginOn: remoteLoginOn(), tmuxPresent: tmuxPresent(), otherDuoKeys: other)
++        let viewer = peer.map { "key \(QUICIdentity.abbreviatedKeyString($0.fingerprint))" } ?? "unknown"
++        return (result, TerminalKeyMacState.logLine(outcome, viewer: viewer))
++    }
++}
+diff --git a/Sources/GlassActTransport/HostXPCWire.swift b/Sources/GlassActTransport/HostXPCWire.swift
+index 1d03149..74594d3 100644
+--- a/Sources/GlassActTransport/HostXPCWire.swift
++++ b/Sources/GlassActTransport/HostXPCWire.swift
+@@ -84,6 +84,9 @@ enum HostXPCWire {
+         case syncRequest = 23
+         case received = 24
+         case viewerBye = 25
++        /// Duo Desktop build (terminal key): TERMINAL_KEY_INSTALL (0x70). The line is
++        /// checked strictly and written by the Host app, never in this sandbox.
++        case terminalKeyInstall = 26
+     }
+ 
+     struct TransportStats: Equatable, Sendable {
+@@ -566,10 +569,19 @@ enum HostXPCWire {
+             xpc_dictionary_set_uint64(dict, "k", InboundControlKind.viewerBye.rawValue)
+             xpc_dictionary_set_uint64(dict, "a", UInt64(reason))
+ 
++        case let .terminalKeyInstall(requestID, keyLine): // Duo Desktop build (terminal key)
++            // A C string crosses XPC: a NUL would cut the line short, so it is refused here.
++            guard (1...ControlMessage.maxTerminalKeyLineBytes).contains(keyLine.utf8.count),
++                  !keyLine.utf8.contains(0) else { return nil }
++            xpc_dictionary_set_uint64(dict, "k", InboundControlKind.terminalKeyInstall.rawValue)
++            xpc_dictionary_set_uint64(dict, "a", UInt64(requestID))
++            setString(dict, "str", keyLine)
++
+         // Host-originated messages are strictly disallowed from Service → App.
+         case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope,
+              .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot,
+-             .screenLock, .textFocus, .unlockState:
++             .screenLock, .textFocus, .unlockState,
++             .terminalKeyResult:
+             return nil
+         }
+ 
+@@ -769,6 +781,13 @@ enum HostXPCWire {
+             let reason = xpc_dictionary_get_uint64(dict, "a")
+             guard reason <= UInt64(UInt8.max) else { return nil }
+             return .viewerBye(reason: UInt8(reason))
++
++        case .terminalKeyInstall: // Duo Desktop build (terminal key)
++            let req = xpc_dictionary_get_uint64(dict, "a")
++            guard req <= UInt64(UInt32.max), let line = getString(dict, "str"),
++                  (1...ControlMessage.maxTerminalKeyLineBytes).contains(line.utf8.count)
++            else { return nil }
++            return .terminalKeyInstall(requestID: UInt32(req), keyLine: line)
+         }
+     }
+ 
+diff --git a/Sources/GlassActTransport/Identity.swift b/Sources/GlassActTransport/Identity.swift
+index 2ff970c..d341dc6 100644
+--- a/Sources/GlassActTransport/Identity.swift
++++ b/Sources/GlassActTransport/Identity.swift
+@@ -221,6 +221,11 @@ public final class AuthorizedViewers: Sendable {
+         /// consult this so an approved agent can never present a viewer cert to
+         /// escape agent controls.
+         public var approvedAs = Kind.unknown
++        /// Duo Desktop build: the host's user answered "Don't Allow" when this key asked to
++        /// add an SSH key (`keys=no`, saved by the earlier Duo Host). Kept through every
++        /// record update, including confirming it as a person (Allow Unlock); only forgetting
++        /// the key removes it. Screen sharing is unchanged.
++        public var sshKeysDenied = false
+         public var label = ""
+         /// The computer it runs on, as it reported (VIEWER_INFO).
+         public var device = ""
+@@ -242,6 +247,7 @@ public final class AuthorizedViewers: Sendable {
+             if viewOnly { fields.append("view") }
+             if kind != .unknown { fields.append("kind=\(kind.rawValue)") }
+             if approvedAs != .unknown { fields.append("as=\(approvedAs.rawValue)") }
++            if sshKeysDenied { fields.append("keys=no") }
+             if !label.isEmpty { fields.append("label=\(Self.encode(label))") }
+             if !device.isEmpty { fields.append("device=\(Self.encode(device))") }
+             if !name.isEmpty { fields.append("name=\(Self.encode(name))") }
+@@ -274,6 +280,7 @@ public final class AuthorizedViewers: Sendable {
+                 switch key {
+                 case "kind": kind = Kind(rawValue: value) ?? .unknown
+                 case "as": approvedAs = Kind(rawValue: value) ?? .unknown; sawApprovedAs = true
++                case "keys": sshKeysDenied = value == "no"
+                 case "label": label = Self.decode(value)
+                 case "device": device = Self.decode(value)
+                 case "name": name = Self.decode(value)
+@@ -342,6 +349,24 @@ public final class AuthorizedViewers: Sendable {
+         return entry.approvedAs == .agent || !entry.label.isEmpty
+     }
+ 
++    /// Duo Desktop build (terminal key): why a TERMINAL_KEY_INSTALL from the viewer that
++    /// presented `peer` (on the transport that delivered it) is refused, or nil to install.
++    /// Only a key this Mac's user approved as a person's viewer (`as=viewer`), with control
++    /// (not view only), never an agent. Decided by the host's own record: what the key
++    /// presents at a connection can only make it stricter. A legacy approval from before
++    /// `as=` is refused until it is confirmed as a person in Approved Viewers. A recorded
++    /// "Don't Allow" (`keys=no`) is always refused, whatever the approval says.
++    public func sshKeyRefusal(for peer: QUICTransport.PeerCertificate?) -> String? {
++        guard let peer, let e = entry(for: peer.fingerprint) else { return "this viewer is not approved on this Mac" }
++        if peer.isAgent || e.isAgent { return "an agent cannot add SSH keys" }
++        if e.viewOnly { return "this viewer is set to view only on this Mac" }
++        if e.sshKeysDenied { return "this Mac's user chose not to allow SSH keys from this viewer" }
++        guard e.approvedAs == .viewer else {
++            return "this key was not approved as a person's viewer on this Mac (confirm it in Approved Viewers)"
++        }
++        return nil
++    }
++
+     public var count: Int { entries.withLock { $0.count } }
+ 
+     /// Every approval, most recently seen (else approved) first.
+diff --git a/Sources/GlassActWire/Control.swift b/Sources/GlassActWire/Control.swift
+index 57da4e1..67a8745 100644
+--- a/Sources/GlassActWire/Control.swift
++++ b/Sources/GlassActWire/Control.swift
+@@ -470,6 +470,11 @@ public enum ControlMessage: Equatable, Sendable {
+     case unlockType(password: SecretBytes)
+     /// Remote unlock (§4.10) — host → viewer (`UnlockState`). Type 0x68.
+     case unlockState(state: UInt8)
++    /// Duo Desktop build (terminal key): viewer → host, add this OpenSSH
++    /// public key line to the Host account's authorized_keys. Type 0x70.
++    case terminalKeyInstall(requestID: UInt32, keyLine: String)
++    /// Duo Desktop build (terminal key): host → viewer, the answer. Type 0x71.
++    case terminalKeyResult(WireTerminalKeyResult)
+     /// Single-window mode — viewer → host: a window-chrome action on the
+     /// shared window:
+     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
+@@ -606,6 +611,8 @@ public enum ControlMessage: Equatable, Sendable {
+         case .displaySnapshot: 0x66
+         case .unlockType: 0x67
+         case .unlockState: 0x68
++        case .terminalKeyInstall: 0x70 // Duo Desktop build (terminal key)
++        case .terminalKeyResult: 0x71
+         }
+     }
+ 
+@@ -853,6 +860,20 @@ public enum ControlMessage: Equatable, Sendable {
+             }
+         case let .unlockState(state):
+             body.writeU8(state)
++        case let .terminalKeyInstall(requestID, keyLine): // Duo Desktop build (terminal key)
++            body.writeU32(requestID)
++            body.writeBytes(Array(keyLine.utf8Prefix(Self.maxTerminalKeyLineBytes).utf8))
++        case let .terminalKeyResult(r):
++            body.writeU32(r.requestID)
++            body.writeU8(r.status.rawValue)
++            body.writeU8((r.remoteLoginOn ? 1 : 0) | (r.tmuxPresent ? 2 : 0))
++            let user = Array(r.userName.utf8Prefix(Self.maxTerminalKeyUserBytes).utf8)
++            body.writeU8(UInt8(user.count))
++            body.writeBytes(user)
++            let reason = Array(r.reason.utf8Prefix(Self.maxTerminalKeyReasonBytes).utf8)
++            body.writeU8(UInt8(reason.count))
++            body.writeBytes(reason)
++            if let n = r.otherDuoKeys { body.writeU16(n) } // Duo Desktop build (other Duo keys): additive
+         }
+         return body.bytes
+     }
+@@ -1091,6 +1112,24 @@ public enum ControlMessage: Equatable, Sendable {
+         case 0x68:
+             guard let state = r.readU8() else { return nil }
+             return .unlockState(state: state)
++        case 0x70: // Duo Desktop build (terminal key)
++            guard let req = r.readU32(), (1...Self.maxTerminalKeyLineBytes).contains(r.remaining),
++                  let bytes = unsafe r.readBytes(r.remaining),
++                  let line = unsafe UTF8Text.string(bytes) else { return nil }
++            return .terminalKeyInstall(requestID: req, keyLine: line)
++        case 0x71:
++            guard let req = r.readU32(), let raw = r.readU8(),
++                  let status = WireTerminalKeyResult.Status(rawValue: raw),
++                  let flags = r.readU8(),
++                  let ulen = r.readU8(), let ubytes = unsafe r.readBytes(Int(ulen)),
++                  let user = unsafe UTF8Text.string(ubytes),
++                  let rlen = r.readU8(), let rbytes = unsafe r.readBytes(Int(rlen)),
++                  let reason = unsafe UTF8Text.string(rbytes) else { return nil }
++            // Duo Desktop build (other Duo keys): an optional u16 after the reason; absent from older Hosts.
++            let other: UInt16? = r.remaining >= 2 ? r.readU16() : nil
++            return .terminalKeyResult(WireTerminalKeyResult(
++                requestID: req, status: status, remoteLoginOn: flags & 1 != 0, tmuxPresent: flags & 2 != 0,
++                userName: user, reason: reason, otherDuoKeys: other))
+         default:
+             return nil
+         }
+@@ -1100,6 +1139,7 @@ public enum ControlMessage: Equatable, Sendable {
+     /// using its declared length.
+     public static func isKnownType(_ t: UInt8) -> Bool {
+         (0x01...0x1F).contains(t) || (0x60...0x68).contains(t) // Duo Desktop build: 0x63 SCREEN_LOCK
++            || (0x70...0x71).contains(t) // Duo Desktop build (terminal key)
+     }
+ 
+     public static func isSensitiveType(_ t: UInt8) -> Bool {
+diff --git a/Sources/GlassActWire/TerminalKey.swift b/Sources/GlassActWire/TerminalKey.swift
+new file mode 100644
+index 0000000..9438362
+--- /dev/null
++++ b/Sources/GlassActWire/TerminalKey.swift
+@@ -0,0 +1,144 @@
++// Duo Desktop build (terminal key) — TERMINAL_KEY_INSTALL (0x70, viewer → host)
++// and TERMINAL_KEY_RESULT (0x71, host → viewer). Additive: an older Host skips
++// 0x70 by its length and never answers, so the viewer falls back after a wait.
++
++import Foundation
++
++/// What the Host answers to one TERMINAL_KEY_INSTALL.
++public struct WireTerminalKeyResult: Equatable, Sendable {
++    public enum Status: UInt8, Sendable {
++        /// The line was added to the account's `authorized_keys`.
++        case installed = 0
++        /// The same key (type and key text) was already there; nothing written.
++        case alreadyThere = 1
++        /// Refused; `reason` says why. Nothing written.
++        case refused = 2
++        /// Duo Desktop build (review fixes 2): not an answer yet. The Host is asking its user
++        /// whether this device may add its SSH key (an approval from before the Host recorded
++        /// that); the real answer follows with the same request ID.
++        case askingOnMac = 3
++    }
++    public var requestID: UInt32
++    public var status: Status
++    /// The SSH port is listening: something accepts on this Mac's port 22 (a hint, not proof of the Remote Login setting).
++    public var remoteLoginOn: Bool
++    /// A `tmux` binary is in one of the usual places.
++    public var tmuxPresent: Bool
++    /// The short name of the account running the Host (the SSH user).
++    public var userName: String
++    /// Plain words, empty unless refused.
++    public var reason: String
++    /// Duo Desktop build (other Duo keys, new-phone M2): with `installed` or `alreadyThere`, how many OTHER key
++    /// lines in the account's `authorized_keys` carry a Duo Desktop label (`DuoKeyLabel`). nil = the Host did not
++    /// say (a Host from before this field, or another status). Additive: a u16 after `reason`; older readers ignore
++    /// bytes after the fields they know.
++    public var otherDuoKeys: UInt16?
++
++    public init(requestID: UInt32, status: Status, remoteLoginOn: Bool, tmuxPresent: Bool,
++                userName: String, reason: String = "", otherDuoKeys: UInt16? = nil) {
++        self.requestID = requestID
++        self.status = status
++        self.remoteLoginOn = remoteLoginOn
++        self.tmuxPresent = tmuxPresent
++        self.userName = userName
++        self.reason = reason
++        self.otherDuoKeys = otherDuoKeys
++    }
++}
++
++extension ControlMessage {
++    /// Upper bound on the key line in TERMINAL_KEY_INSTALL (an RSA-8192 line
++    /// is about 1.4 KB; anything bigger is refused at parse).
++    public static let maxTerminalKeyLineBytes = 4096
++    /// Upper bounds on the strings in TERMINAL_KEY_RESULT.
++    public static let maxTerminalKeyUserBytes = 255
++    public static let maxTerminalKeyReasonBytes = 255
++}
++
++/// Duo Desktop build (named key lines, new-phone M2): the comment on a key line Duo Desktop adds. One field that the
++/// strict line check (`TerminalKeyLine.check`: letters, digits and `- . _ @ : +`) already accepts, so a Host from
++/// before this still adds it unchanged:
++/// - `duo-desktop` (the plain label; every line before M2, and a device with no name), or
++/// - `duo-desktop:` + the device's name as UTF-8, base64url without padding (RFC 4648 section 5), at most
++///   `maxNameBytes` bytes of name (cut at a character boundary).
++/// `parse` is exact: the whole comment, canonical base64url only, valid UTF-8, no control characters; anything else
++/// is not a Duo Desktop label.
++public enum DuoKeyLabel: Equatable, Sendable {
++    case plain
++    case named(String)
++
++    public static let plainComment = "duo-desktop"
++    public static let namedPrefix = "duo-desktop:"
++    /// 64 bytes of name = 86 base64url characters; with the prefix 98 bytes, far under the 4096-byte line limit.
++    public static let maxNameBytes = 64
++
++    /// The comment for a device called `name` (trimmed, control characters dropped, cut to `maxNameBytes`).
++    public static func comment(deviceName name: String) -> String {
++        let n = cleanName(name)
++        return n.isEmpty ? plainComment : namedPrefix + base64url(Array(n.utf8))
++    }
++
++    /// The name as it would be written (what `parse` gives back for `comment(deviceName:)`).
++    public static func cleanName(_ name: String) -> String {
++        let kept = String(String.UnicodeScalarView(name.unicodeScalars.filter {
++            !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format
++                || $0 == "\u{200D}" // keep the joiner inside emoji
++        }))
++        let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
++        var out = ""
++        var bytes = 0
++        for ch in trimmed { // whole characters only
++            let n = ch.utf8.count
++            guard bytes + n <= maxNameBytes else { break }
++            out.append(ch); bytes += n
++        }
++        return out.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    /// The label a comment field carries, or nil when it is not a Duo Desktop label.
++    public static func parse(_ comment: String) -> DuoKeyLabel? {
++        if comment == plainComment { return .plain }
++        guard comment.hasPrefix(namedPrefix) else { return nil }
++        let body = String(comment.dropFirst(namedPrefix.count))
++        guard !body.isEmpty, body.utf8.count <= (maxNameBytes * 4 + 2) / 3,
++              let bytes = unbase64url(body), base64url(bytes) == body,
++              let name = bytes.withUnsafeBytes({ unsafe UTF8Text.string($0) }), !name.isEmpty, cleanName(name) == name
++        else { return nil }
++        return .named(name)
++    }
++
++    private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
++
++    static func base64url(_ bytes: [UInt8]) -> String {
++        var out: [UInt8] = []
++        var i = 0
++        while i < bytes.count {
++            let b0 = bytes[i], b1 = i + 1 < bytes.count ? bytes[i + 1] : 0, b2 = i + 2 < bytes.count ? bytes[i + 2] : 0
++            out.append(alphabet[Int(b0 >> 2)])
++            out.append(alphabet[Int((b0 & 3) << 4 | b1 >> 4)])
++            if i + 1 < bytes.count { out.append(alphabet[Int((b1 & 15) << 2 | b2 >> 6)]) }
++            if i + 2 < bytes.count { out.append(alphabet[Int(b2 & 63)]) }
++            i += 3
++        }
++        return String(decoding: out, as: UTF8.self)
++    }
++
++    static func unbase64url(_ s: String) -> [UInt8]? {
++        var vals: [UInt8] = []
++        for c in s.utf8 {
++            guard let v = alphabet.firstIndex(of: c) else { return nil }
++            vals.append(UInt8(v))
++        }
++        guard vals.count % 4 != 1 else { return nil }
++        var out: [UInt8] = []
++        var i = 0
++        while i < vals.count {
++            let v0 = vals[i], v1 = vals[i + 1]
++            out.append(v0 << 2 | v1 >> 4)
++            if i + 2 < vals.count { out.append((v1 & 15) << 4 | vals[i + 2] >> 2) }
++            if i + 3 < vals.count { out.append((vals[i + 2] & 3) << 6 | vals[i + 3]) }
++            i += 4
++        }
++        return out
++    }
++}
+diff --git a/Tests/CoreTests/DuoKeyLabelTests.swift b/Tests/CoreTests/DuoKeyLabelTests.swift
+new file mode 100644
+index 0000000..5f223bf
+--- /dev/null
++++ b/Tests/CoreTests/DuoKeyLabelTests.swift
+@@ -0,0 +1,129 @@
++import Foundation
++import Testing
++import GlassActCore
++import GlassActWire
++
++/// Duo Desktop build (new-phone M2): named key lines (`DuoKeyLabel`) and the count of other Duo Desktop keys the
++/// Host answers with the add. Made-up keys (their private halves were thrown away); every write goes to a made-up
++/// home folder.
++@Suite struct DuoKeyLabelTests {
++    static let edBody = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB"
++    static let ecdsaBody = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLcoWin/AYwN3XTYxwOihv81y5nXJvtoQk1miV5XUIVQ5GfIWwjrTD97buqT8BHeMmQCap6c94jNiDEm6DRRPIM="
++    static let otherEd = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGnG2Ha8m0Uw7m3vY0rI8m7JbL1Qo5y3f2s4d6k8a0c2"
++    static let unrelated = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD"
++
++    @Test(arguments: ["Test Phone", "My iPad (2)", "a/b\\c\"d'e `f` $g; h|i", "Téléphone 📱 日本語",
++                      "👨‍👩‍👧 family", "x", "  padded  "])
++    func roundTrip(name: String) throws {
++        let c = DuoKeyLabel.comment(deviceName: name)
++        #expect(c.hasPrefix(DuoKeyLabel.namedPrefix))
++        #expect(DuoKeyLabel.parse(c) == .named(DuoKeyLabel.cleanName(name)))
++        #expect(DuoKeyLabel.cleanName(name) == name.trimmingCharacters(in: .whitespaces))
++        // The whole line passes the line check as it is (unchanged since the first terminal-key Host).
++        guard case .success = TerminalKeyLine.check(Self.edBody + " " + c) else {
++            Issue.record("check refused \(c)"); return
++        }
++    }
++
++    @Test func emptyNameIsThePlainLabel() {
++        for n in ["", "   ", "\n\t", "\u{0007}"] {
++            #expect(DuoKeyLabel.comment(deviceName: n) == "duo-desktop")
++        }
++        #expect(DuoKeyLabel.parse("duo-desktop") == .plain)
++    }
++
++    @Test func overLongNameIsCutAtACharacterAndFitsTheLine() throws {
++        let long = String(repeating: "é", count: 100) // 200 bytes
++        let c = DuoKeyLabel.comment(deviceName: long)
++        guard case let .named(n)? = DuoKeyLabel.parse(c) else { Issue.record("not parsed"); return }
++        #expect(n == String(repeating: "é", count: 32)) // 64 bytes
++        #expect(n.utf8.count <= DuoKeyLabel.maxNameBytes)
++        let emoji = DuoKeyLabel.comment(deviceName: String(repeating: "📱", count: 40)) // 4 bytes each
++        #expect(DuoKeyLabel.parse(emoji) == .named(String(repeating: "📱", count: 16)))
++        // Longest key the app makes is far below; even the biggest RSA line stays under the limit.
++        let line = Self.ecdsaBody + " " + c
++        #expect(line.utf8.count <= ControlMessage.maxTerminalKeyLineBytes)
++        #expect(c.utf8.count <= DuoKeyLabel.namedPrefix.utf8.count + 86)
++        guard case .success = TerminalKeyLine.check(line) else { Issue.record("refused"); return }
++    }
++
++    @Test func parseIsExact() {
++        for bad in ["duo-desktop:", "duo-desktop:A", "duo-desktop:QR", "duo-desktop:QQ==", "duo-desktop:Q+",
++                    "xduo-desktop", "duo-desktop2", "duo-desktopx", "Duo-Desktop", "duo-desktop:%41",
++                    "my-duo-desktop", "duo-desktop:" + String(repeating: "QUFB", count: 30),
++                    "duo-desktop:" + "Bw" /* a control character */, "", "duo"] {
++            #expect(DuoKeyLabel.parse(bad) == nil, "\(bad)")
++        }
++        #expect(DuoKeyLabel.parse("duo-desktop:QQ") == .named("A"))
++    }
++
++    static let fixture = [
++        edBody + " duo-desktop",                                          // this device (plain, as before M2)
++        otherEd + " duo-desktop",                                         // another plain Duo line
++        ecdsaBody + " " + DuoKeyLabel.comment(deviceName: "Old Phone"),   // a named Duo line
++        unrelated + " someone@laptop",                                    // unrelated
++        "# " + otherEd + " duo-desktop",                                  // commented out
++        "#" + unrelated + " duo-desktop",                                 // commented out, no space
++        "no-pty,command=\"duo-desktop\" " + unrelated + " duo-desktop",   // options in front
++        unrelated + " not-duo-desktop:QQ",                                // label only as a substring
++        "",
++    ].joined(separator: "\n") + "\n"
++
++    @Test func countIsExactlyTheOtherDuoLines() throws {
++        guard case let .success(me) = TerminalKeyLine.check(Self.edBody + " " + DuoKeyLabel.comment(deviceName: "New Phone")) else {
++            Issue.record("refused"); return
++        }
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.fixture) == 2)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.fixture.replacingOccurrences(of: "\n", with: "\r\n")) == 2)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: "") == 0)
++        #expect(TerminalKeyLine.otherDuoKeyCount(excluding: me, in: Self.edBody + " duo-desktop\n") == 0)
++    }
++
++    private func madeUpHome(with text: String?) throws -> URL {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("duolabel-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir.appendingPathComponent(".ssh"), withIntermediateDirectories: true)
++        if let text { try Data(text.utf8).write(to: dir.appendingPathComponent(".ssh/authorized_keys")) }
++        return dir
++    }
++
++    @Test func addingANamedLineKeepsTheFileAndCounts() throws {
++        // The fixture without this device's line; then the add, then the same add again.
++        let before = Self.fixture.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
++        let home = try madeUpHome(with: before)
++        defer { try? FileManager.default.removeItem(at: home) }
++        let file = home.appendingPathComponent(".ssh/authorized_keys")
++        let line = Self.edBody + " " + DuoKeyLabel.comment(deviceName: "New Phone")
++        let first = TerminalKeyInstaller(home: home).installCounting(line)
++        guard case .installed = first.outcome else { Issue.record("\(first.outcome)"); return }
++        #expect(first.otherDuoKeys == 2)
++        let after = try Data(contentsOf: file)
++        #expect(after == Data((before + line + "\n").utf8)) // the old bytes, byte for byte, plus one line
++        let again = TerminalKeyInstaller(home: home).installCounting(line)
++        guard case .alreadyThere = again.outcome else { Issue.record("\(again.outcome)"); return }
++        #expect(again.otherDuoKeys == 2) // its own line is not counted
++        #expect(try Data(contentsOf: file) == after)
++        let refused = TerminalKeyInstaller(home: home).installCounting("no-pty " + line)
++        #expect(refused.otherDuoKeys == nil)
++    }
++
++    @Test func wireCarriesTheCountAndOlderHostsSayNothing() {
++        func roundTrip(_ m: ControlMessage) -> ControlMessage? {
++            var d = ControlDeframer()
++            d.append(m.encoded())
++            if case let .message(got) = d.next() { return got }
++            return nil
++        }
++        let with = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 9, status: .installed, remoteLoginOn: true, tmuxPresent: true, userName: "someone", otherDuoKeys: 1))
++        let without = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 9, status: .installed, remoteLoginOn: true, tmuxPresent: true, userName: "someone"))
++        #expect(roundTrip(with) == with)
++        #expect(roundTrip(without) == without) // a Host from before: nil, the app shows no line
++        // The addition is only two bytes at the end: an older reader stops after `reason` and ignores them.
++        let a = with.encoded(), b = without.encoded()
++        #expect(a.count == b.count + 2)
++        #expect(Array(a.suffix(2)) == [0, 1] || Array(a.suffix(2)) == [1, 0])
++        #expect(TerminalKeyMacState.result(requestID: 1, outcome: .refused(reason: "x"), userName: "u",
++                                           remoteLoginOn: true, tmuxPresent: true, otherDuoKeys: 3).otherDuoKeys == nil)
++    }
++}
+diff --git a/Tests/CoreTests/TerminalKeyEngineTests.swift b/Tests/CoreTests/TerminalKeyEngineTests.swift
+new file mode 100644
+index 0000000..80aef14
+--- /dev/null
++++ b/Tests/CoreTests/TerminalKeyEngineTests.swift
+@@ -0,0 +1,43 @@
++import Foundation
++import Testing
++@testable import GlassActCore
++import GlassActTestSupport
++import GlassActWire
++
++/// Duo Desktop build (terminal key, on v26.12.7): HostEngine passes
++/// TERMINAL_KEY_INSTALL (0x70) to the app only after the handshake, and its
++/// answer goes out as TERMINAL_KEY_RESULT (0x71) with Part 2's count.
++@Suite struct TerminalKeyEngineTests {
++    static let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB duo-desktop"
++
++    private func results(_ capture: CaptureTransport) -> [WireTerminalKeyResult] {
++        var d = ControlDeframer()
++        for data in capture.sentControl { d.append(Array(data)) }
++        var out: [WireTerminalKeyResult] = []
++        while let event = d.next() {
++            if case let .message(.terminalKeyResult(r)) = event { out.append(r) }
++        }
++        return out
++    }
++
++    @Test func installReachesTheAppAfterTheHandshakeAndTheAnswerGoesOut() {
++        let capture = CaptureTransport()
++        let host = HostEngine(width: 256, height: 192, transport: capture)
++        var asked: [(UInt32, String)] = []
++        host.onTerminalKeyInstall = { asked.append(($0, $1)) }
++        host.start(nowUS: 0)
++        // Before HELLO_OK: held back, as everything that acts on this Mac.
++        host.handleControl(Data(ControlMessage.terminalKeyInstall(requestID: 1, keyLine: Self.line).encoded()), nowUS: 500)
++        #expect(asked.isEmpty)
++        let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0,
++                                             geoWidth: 0, geoHeight: 0, geoScale: 0)
++        host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
++        host.handleControl(Data(ControlMessage.terminalKeyInstall(requestID: 2, keyLine: Self.line).encoded()), nowUS: 2_000)
++        #expect(asked.map(\.0).contains(2) && asked.last?.1 == Self.line)
++        let answer = WireTerminalKeyResult(requestID: 2, status: .installed, remoteLoginOn: true, tmuxPresent: true,
++                                           userName: "tester", otherDuoKeys: 1)
++        host.sendTerminalKeyResult(answer)
++        #expect(results(capture) == [answer])
++        #expect(ControlMessage.isKnownType(0x70) && ControlMessage.isKnownType(0x71))
++    }
++}
+diff --git a/Tests/CoreTests/TerminalKeyInstallTests.swift b/Tests/CoreTests/TerminalKeyInstallTests.swift
+new file mode 100644
+index 0000000..a42ee1a
+--- /dev/null
++++ b/Tests/CoreTests/TerminalKeyInstallTests.swift
+@@ -0,0 +1,152 @@
++import Foundation
++import Testing
++import GlassActCore
++import GlassActWire
++
++/// Duo Desktop build (terminal key). Made-up keys (their private halves were
++/// thrown away); every file write goes to a made-up home folder.
++@Suite struct TerminalKeyInstallTests {
++    static let ed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB duo-desktop"
++    static let edFingerprint = "SHA256:0w0OY4RbCipRDHRI9tzIkmqitRcwce/2YVGfKbQ+ACU"
++    static let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLcoWin/AYwN3XTYxwOihv81y5nXJvtoQk1miV5XUIVQ5GfIWwjrTD97buqT8BHeMmQCap6c94jNiDEm6DRRPIM= duo-desktop"
++
++    private func madeUpHome() throws -> URL {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("termkey-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
++        return dir
++    }
++
++    private func mode(_ url: URL) throws -> Int {
++        try (FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? -1
++    }
++
++    @Test func goodLinesPass() throws {
++        for line in [Self.ed, Self.ecdsa, String(Self.ed.dropLast(" duo-desktop".count))] {
++            guard case let .success(k) = TerminalKeyLine.check(line) else {
++                Issue.record("refused \(line)"); continue
++            }
++            #expect(k.line == line)
++        }
++        guard case let .success(k) = TerminalKeyLine.check(Self.ed) else { return }
++        #expect(k.fingerprint == Self.edFingerprint) // as ssh-keygen -l prints it
++    }
++
++    static let ecdsaAsEd: String = ecdsa.replacingOccurrences(of: "ecdsa-sha2-nistp256 ", with: "ssh-ed25519 ")
++    static let badLines: [(String, String)] = {
++        var a: [(String, String)] = []
++        a.append(("", "empty"))
++        a.append((String(repeating: "a", count: 4097), "too long"))
++        a.append((Self.ed + "\nssh-ed25519 AAAA x", "line break"))
++        a.append((Self.ed + "\r", "line break"))
++        a.append(("command=\"/bin/sh\" " + Self.ed, "quotes"))
++        a.append(("no-pty " + Self.ed, "type is not known"))
++        a.append(("ssh-dss AAAAB3NzaC1kc3MAAAA x", "type is not known"))
++        a.append((Self.ed.replacingOccurrences(of: " duo", with: "\tduo"), "not allowed"))
++        a.append((" " + Self.ed, "extra spaces"))
++        a.append((Self.ed + " ", "extra spaces"))
++        a.append((Self.ed.replacingOccurrences(of: " duo-desktop", with: "  duo-desktop"), "extra spaces"))
++        a.append(("ssh-ed25519 AAAA$C3Nz x", "base64"))
++        a.append(("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 x", "incomplete"))
++        // An ecdsa body labelled ed25519.
++        a.append((ecdsaAsEd, "match"))
++        a.append((Self.ed + " more", "not one key"))
++        a.append((Self.ed.replacingOccurrences(of: "duo-desktop", with: "duo;rm"), "not allowed"))
++        a.append((Self.ed.replacingOccurrences(of: "duo-desktop", with: "duo\\x"), "backslash"))
++        a.append((Self.ed.replacingOccurrences(of: "duo-desktop", with: "dűo"), "not allowed"))
++        return a
++    }()
++
++    @Test(arguments: badLines)
++    func badLinesAreRefused(_ line: String, _ reasonPart: String) {
++        guard case let .failure(r) = TerminalKeyLine.check(line) else {
++            Issue.record("accepted \(line.debugDescription)"); return
++        }
++        #expect(r.reason.contains(reasonPart), "\(r.reason)")
++    }
++
++    @Test func createsFolderAndFileWithTightModes() throws {
++        let home = try madeUpHome()
++        defer { try? FileManager.default.removeItem(at: home) }
++        let out = TerminalKeyInstaller(home: home).install(Self.ed)
++        #expect(out == .installed(fingerprint: Self.edFingerprint))
++        let ssh = home.appendingPathComponent(".ssh"), file = ssh.appendingPathComponent("authorized_keys")
++        #expect(try mode(ssh) == 0o700)
++        #expect(try mode(file) == 0o600)
++        #expect(try String(contentsOf: file, encoding: .utf8) == Self.ed + "\n")
++    }
++
++    @Test func appendsOnceAndKeepsEverythingElse() throws {
++        let home = try madeUpHome()
++        defer { try? FileManager.default.removeItem(at: home) }
++        let ssh = home.appendingPathComponent(".ssh"), file = ssh.appendingPathComponent("authorized_keys")
++        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true,
++                                                attributes: [.posixPermissions: 0o755])
++        // Another key with options, a comment line, CRLF, and no final line end.
++        let before = "# mine\r\nfrom=\"10.0.0.1\" " + Self.ecdsa.replacingOccurrences(of: "duo-desktop", with: "laptop")
++        try Data(before.utf8).write(to: file)
++        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
++        let installer = TerminalKeyInstaller(home: home)
++        #expect(installer.install(Self.ed) == .installed(fingerprint: Self.edFingerprint))
++        // Same key, another comment: already there; and the ecdsa key with options in front: already there.
++        #expect(installer.install(Self.ed.replacingOccurrences(of: "duo-desktop", with: "other")) ==
++                .alreadyThere(fingerprint: Self.edFingerprint))
++        guard case .alreadyThere = installer.install(Self.ecdsa) else { Issue.record("ecdsa duplicated"); return }
++        let after = try Data(contentsOf: file)
++        #expect(after == Data((before + "\n" + Self.ed + "\n").utf8)) // old bytes untouched, one new line
++        #expect(try mode(ssh) == 0o755) // an existing folder and file keep their modes
++        #expect(try mode(file) == 0o644)
++    }
++
++    @Test func refusesALinkOrAFileInPlaceOfTheFolder() throws {
++        let home = try madeUpHome()
++        defer { try? FileManager.default.removeItem(at: home) }
++        try Data("x".utf8).write(to: home.appendingPathComponent(".ssh"))
++        guard case .refused = TerminalKeyInstaller(home: home).install(Self.ed) else { Issue.record("wrote"); return }
++
++        let home2 = try madeUpHome()
++        defer { try? FileManager.default.removeItem(at: home2) }
++        let ssh = home2.appendingPathComponent(".ssh")
++        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
++        let target = home2.appendingPathComponent("elsewhere")
++        try Data().write(to: target)
++        try FileManager.default.createSymbolicLink(at: ssh.appendingPathComponent("authorized_keys"),
++                                                   withDestinationURL: target)
++        guard case .refused = TerminalKeyInstaller(home: home2).install(Self.ed) else { Issue.record("followed link"); return }
++        #expect(try Data(contentsOf: target).isEmpty)
++    }
++
++    @Test func refusedLineWritesNothing() throws {
++        let home = try madeUpHome()
++        defer { try? FileManager.default.removeItem(at: home) }
++        guard case .refused = TerminalKeyInstaller(home: home).install("no-pty " + Self.ed) else {
++            Issue.record("accepted"); return
++        }
++        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".ssh").path))
++    }
++
++    @Test func logLineNeverCarriesTheKey() {
++        let line = TerminalKeyMacState.logLine(.installed(fingerprint: Self.edFingerprint), viewer: "Phone")
++        #expect(line.contains(Self.edFingerprint) && line.contains("Phone"))
++        #expect(!line.contains("AAAAC3Nza"))
++    }
++
++    @Test func wireRoundTripAndOlderPeersSkipIt() throws {
++        let install = ControlMessage.terminalKeyInstall(requestID: 7, keyLine: Self.ed)
++        let result = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 7, status: .refused, remoteLoginOn: true, tmuxPresent: false, userName: "someone",
++            reason: "the key line is empty"))
++        var d = ControlDeframer()
++        d.append(install.encoded())
++        d.append(result.encoded())
++        #expect(d.next() == .message(install))
++        #expect(d.next() == .message(result))
++        // An older peer: the same bytes under a type it does not know are skipped by length.
++        var stale = install.encoded()
++        stale[0] = 0x7E
++        var old = ControlDeframer()
++        old.append(stale)
++        old.append(ControlMessage.ping(nonce: 1, tUS: 2).encoded())
++        #expect(old.next() == .skippedUnknown(type: 0x7E))
++        #expect(old.next() == .message(.ping(nonce: 1, tUS: 2)))
++    }
++}
+diff --git a/Tests/ShareTests/HostTerminalKeyTests.swift b/Tests/ShareTests/HostTerminalKeyTests.swift
+new file mode 100644
+index 0000000..20968f6
+--- /dev/null
++++ b/Tests/ShareTests/HostTerminalKeyTests.swift
+@@ -0,0 +1,208 @@
++import Foundation
++import Testing
++import GlassActCore
++@testable import GlassActShare
++import GlassActTransport
++import GlassActWire
++
++/// Duo Desktop build (terminal key, on v26.12.7): the Host app side of
++/// TERMINAL_KEY_INSTALL. The permission is the Host's own approval record
++/// (`AuthorizedViewers.sshKeyRefusal`: an approved person's viewer, `as=viewer`,
++/// with control); the write is append only; the answer carries Part 2's count of
++/// other Duo Desktop key lines. Made-up keys and a made-up home folder.
++@Suite struct HostTerminalKeyTests {
++    static let phone = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB duo-desktop"
++    static let otherDuo = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGnG2Ha8m0Uw7m3vY0rI8m7JbL1Qo5y3f2s4d6k8a0c2 duo-desktop"
++    static let unrelated = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD someone@laptop"
++
++    static let person = String(repeating: "a", count: 64)
++    static let watcher = String(repeating: "b", count: 64)
++    static let agent = String(repeating: "c", count: 64)
++    static let legacy = String(repeating: "d", count: 64)
++    static let stranger = String(repeating: "e", count: 64)
++
++    static func peer(_ fp: String, agent: Bool = false) -> QUICTransport.PeerCertificate {
++        QUICTransport.PeerCertificate(fingerprint: fp, commonName: agent ? "glassact-agent" : "glassact-viewer")
++    }
++
++    /// An approval list as the Host writes it: a person's viewer, a view-only
++    /// viewer, an agent, and a legacy line from before `as=`.
++    static func viewers() throws -> (AuthorizedViewers, URL) {
++        let url = FileManager.default.temporaryDirectory
++            .appendingPathComponent("duo-terminal-key-viewers-\(UInt64.random(in: 0...UInt64.max))")
++        try """
++            \(person) kind=viewer as=viewer approved=1
++            \(watcher) view kind=viewer as=viewer approved=1
++            \(agent) kind=agent as=agent approved=1
++            \(legacy) kind=viewer approved=1
++            """.write(to: url, atomically: true, encoding: .utf8)
++        return (AuthorizedViewers(url: url), url)
++    }
++
++    static func home(seed: String?) throws -> URL {
++        let home = FileManager.default.temporaryDirectory
++            .appendingPathComponent("duo-terminal-key-home-\(UInt64.random(in: 0...UInt64.max))")
++        try FileManager.default.createDirectory(at: home.appendingPathComponent(".ssh"), withIntermediateDirectories: true)
++        if let seed {
++            try Data(seed.utf8).write(to: home.appendingPathComponent(".ssh/authorized_keys"))
++        }
++        return home
++    }
++
++    static func handler(_ viewers: AuthorizedViewers, home: URL) -> HostTerminalKeyHandler {
++        HostTerminalKeyHandler(refusal: { viewers.sshKeyRefusal(for: $0) },
++                               installer: TerminalKeyInstaller(home: home), userName: "tester",
++                               remoteLoginOn: { true }, tmuxPresent: { false })
++    }
++
++    @Test func approvedPersonInstallsOneLineKeepsTheRestAndCountsOtherDuoKeys() throws {
++        let (viewers, listURL) = try Self.viewers()
++        let original = Self.otherDuo + "\n" + Self.unrelated + "\n"
++        let home = try Self.home(seed: original)
++        defer { try? FileManager.default.removeItem(at: listURL); try? FileManager.default.removeItem(at: home) }
++
++        let (result, log) = Self.handler(viewers, home: home)
++            .answer(requestID: 5, keyLine: Self.phone, peer: Self.peer(Self.person))
++        #expect(result.status == .installed && result.requestID == 5 && result.reason.isEmpty)
++        #expect(result.otherDuoKeys == 1) // the other duo-desktop line; the unrelated key is not counted
++        #expect(result.userName == "tester" && result.remoteLoginOn && !result.tmuxPresent)
++        let after = try String(contentsOf: home.appendingPathComponent(".ssh/authorized_keys"), encoding: .utf8)
++        #expect(after == original + Self.phone + "\n") // the original bytes, then one new line
++        #expect(log.contains("installed") && !log.contains("AAAAC3Nza"))
++
++        // Again: already there, nothing written, the same count.
++        let (again, _) = Self.handler(viewers, home: home)
++            .answer(requestID: 6, keyLine: Self.phone, peer: Self.peer(Self.person))
++        #expect(again.status == .alreadyThere && again.otherDuoKeys == 1)
++        #expect(try String(contentsOf: home.appendingPathComponent(".ssh/authorized_keys"), encoding: .utf8)
++                == original + Self.phone + "\n")
++
++        // And it crosses the wire with the count (0x71 + its additive u16).
++        var d = ControlDeframer()
++        d.append(ControlMessage.terminalKeyResult(result).encoded())
++        #expect(d.next() == .message(.terminalKeyResult(result)))
++    }
++
++    /// A key that is not an approved person's viewer is refused, and nothing is written.
++    @Test(arguments: [
++        (stranger, false, "not approved"),
++        (watcher, false, "view only"),
++        (agent, false, "agent"),
++        (agent, true, "agent"),
++        (person, true, "agent"), // an agent certificate on a person's key is stricter, never looser
++        (legacy, false, "not approved as a person"),
++    ])
++    func notAnApprovedViewerIsRefused(_ fp: String, _ agentCert: Bool, _ reasonPart: String) throws {
++        let (viewers, listURL) = try Self.viewers()
++        let original = Self.unrelated + "\n"
++        let home = try Self.home(seed: original)
++        defer { try? FileManager.default.removeItem(at: listURL); try? FileManager.default.removeItem(at: home) }
++
++        let (result, log) = Self.handler(viewers, home: home)
++            .answer(requestID: 9, keyLine: Self.phone, peer: Self.peer(fp, agent: agentCert))
++        #expect(result.status == .refused && result.otherDuoKeys == nil)
++        #expect(result.reason.contains(reasonPart), "\(result.reason)")
++        #expect(log.contains("refused"))
++        #expect(try String(contentsOf: home.appendingPathComponent(".ssh/authorized_keys"), encoding: .utf8) == original)
++    }
++
++    @Test func noPeerOrAnAgentDrivingTheSessionIsRefused() throws {
++        let (viewers, listURL) = try Self.viewers()
++        let home = try Self.home(seed: nil)
++        defer { try? FileManager.default.removeItem(at: listURL); try? FileManager.default.removeItem(at: home) }
++        let h = Self.handler(viewers, home: home)
++        #expect(h.answer(requestID: 1, keyLine: Self.phone, peer: nil).result.status == .refused)
++        let driven = h.answer(requestID: 2, keyLine: Self.phone, peer: Self.peer(Self.person), agentDriving: true)
++        #expect(driven.result.status == .refused && driven.result.reason.contains("agent"))
++        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".ssh/authorized_keys").path))
++    }
++
++    /// A legacy approval becomes eligible once this Mac's user confirms it as a person
++    /// (upstream's Approved Viewers step), the same rule as remote unlock.
++    @Test func legacyApprovalInstallsAfterConfirmAsViewer() throws {
++        let (viewers, listURL) = try Self.viewers()
++        let home = try Self.home(seed: nil)
++        defer { try? FileManager.default.removeItem(at: listURL); try? FileManager.default.removeItem(at: home) }
++        #expect(viewers.sshKeyRefusal(for: Self.peer(Self.legacy)) != nil)
++        #expect(try viewers.confirmAsViewer(Self.legacy))
++        let (result, _) = Self.handler(viewers, home: home)
++            .answer(requestID: 3, keyLine: Self.phone, peer: Self.peer(Self.legacy))
++        #expect(result.status == .installed && result.otherDuoKeys == 0)
++    }
++
++    @Test func aBadLineIsRefusedByTheStrictCheck() throws {
++        let (viewers, listURL) = try Self.viewers()
++        let home = try Self.home(seed: nil)
++        defer { try? FileManager.default.removeItem(at: listURL); try? FileManager.default.removeItem(at: home) }
++        let (result, _) = Self.handler(viewers, home: home)
++            .answer(requestID: 4, keyLine: "command=\"x\" " + Self.phone, peer: Self.peer(Self.person))
++        #expect(result.status == .refused)
++        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".ssh/authorized_keys").path))
++    }
++}
++
++/// Duo Desktop build (fix round 1): a "Don't Allow" saved by the earlier Duo Host
++/// (`keys=no`) survives load, ordinary record updates and Allow Unlock
++/// (`confirmAsViewer`), and keeps refusing the key. Temporary list and home only.
++@Suite struct HostSSHKeyRefusalKeptTests {
++    static let denied = String(repeating: "f", count: 64)
++
++    static func list(_ text: String) throws -> URL {
++        let url = FileManager.default.temporaryDirectory
++            .appendingPathComponent("duo-ssh-refusal-viewers-\(UInt64.random(in: 0...UInt64.max))")
++        try text.write(to: url, atomically: true, encoding: .utf8)
++        return url
++    }
++
++    /// Three review expectations: after Allow Unlock the denial is still
++    /// saved, the request is refused, and no key file is written.
++    @Test func explicitKeyRefusalSurvivesAllowUnlock() throws {
++        let fp = HostTerminalKeyTests.legacy
++        let url = try Self.list("\(fp) keys=no kind=viewer approved=1\n")
++        let home = try HostTerminalKeyTests.home(seed: nil)
++        defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: home) }
++        let viewers = AuthorizedViewers(url: url)
++        let peer = HostTerminalKeyTests.peer(fp)
++        #expect(viewers.sshKeyRefusal(for: peer) != nil)
++        #expect(try viewers.confirmAsViewer(fp))
++        let saved = try String(contentsOf: url, encoding: .utf8)
++        #expect(saved.contains("as=viewer"))
++        #expect(saved.contains("keys=no"))
++        let (result, _) = HostTerminalKeyTests.handler(viewers, home: home)
++            .answer(requestID: 99, keyLine: HostTerminalKeyTests.phone, peer: peer)
++        #expect(result.status == .refused)
++        #expect(result.reason.contains("chose not to allow SSH keys"))
++        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent(".ssh/authorized_keys").path))
++        // A fresh load of what was saved still refuses.
++        #expect(AuthorizedViewers(url: url).sshKeyRefusal(for: peer) != nil)
++    }
++
++    /// Plain load/save round trip: `keys=no` is kept through every ordinary update
++    /// (re-approve, seen, device, rename, view only on and off), and other entries are untouched.
++    @Test func keysNoSurvivesLoadAndSave() throws {
++        let fp = Self.denied, other = HostTerminalKeyTests.person
++        let url = try Self.list("""
++            \(fp) kind=viewer as=viewer keys=no approved=1
++            \(other) kind=viewer as=viewer approved=1
++            """)
++        defer { try? FileManager.default.removeItem(at: url) }
++        let viewers = AuthorizedViewers(url: url)
++        #expect(viewers.entry(for: fp)?.sshKeysDenied == true)
++        #expect(viewers.entry(for: other)?.sshKeysDenied == false)
++        try viewers.add(fp, kind: .viewer)
++        viewers.noteSeen(fp, kind: .viewer, address: "192.0.2.1")
++        viewers.noteDevice(fp, device: "Phone")
++        try viewers.rename(fp, to: "Mine")
++        try viewers.setViewOnly(fp, true)
++        try viewers.setViewOnly(fp, false)
++        let text = try String(contentsOf: url, encoding: .utf8)
++        let line = text.split(whereSeparator: \.isNewline).first { $0.hasPrefix(fp) }
++        #expect(line?.contains(" keys=no") == true)
++        #expect(!text.split(whereSeparator: \.isNewline).first { $0.hasPrefix(other) }!.contains("keys="))
++        let reloaded = AuthorizedViewers(url: url)
++        #expect(reloaded.entry(for: fp)?.sshKeysDenied == true)
++        #expect(reloaded.entry(for: fp)?.approvedAs == .viewer)
++        #expect(reloaded.sshKeyRefusal(for: HostTerminalKeyTests.peer(fp)) != nil)
++        #expect(reloaded.sshKeyRefusal(for: HostTerminalKeyTests.peer(other)) == nil)
++    }
++}
+diff --git a/Tests/TransportTests/TerminalKeyXPCTests.swift b/Tests/TransportTests/TerminalKeyXPCTests.swift
+new file mode 100644
+index 0000000..55669a6
+--- /dev/null
++++ b/Tests/TransportTests/TerminalKeyXPCTests.swift
+@@ -0,0 +1,48 @@
++#if os(macOS)
++import Foundation
++@testable import GlassActTransport
++import GlassActWire
++import Testing
++import XPC
++
++/// Duo Desktop build (terminal key, on v26.12.7): the sandboxed
++/// HostNetworkService passes TERMINAL_KEY_INSTALL (0x70) to the Host app over
++/// the typed XPC bridge (it used to be dropped as unknown); the answer (0x71)
++/// is host-originated and never crosses Service → App.
++@Suite struct TerminalKeyXPCTests {
++    static let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJtFYnnnurmhBwS76STVJmtpyWFw0g3TqaWtQvkJ17YB duo-desktop"
++
++    @Test func installCrossesTheBridge() throws {
++        let original = ControlMessage.terminalKeyInstall(requestID: 0xDEAD_BEEF, keyLine: Self.line)
++        let encoded = try #require(HostXPCWire.makeInboundControlMessage(sessionID: 3, message: original))
++        #expect(HostXPCWire.op(of: encoded) == .inboundControl)
++        #expect(HostXPCWire.decodeInboundControl(from: encoded) == original)
++    }
++
++    @Test func resultNeverCrossesServiceToApp() {
++        let result = ControlMessage.terminalKeyResult(WireTerminalKeyResult(
++            requestID: 1, status: .installed, remoteLoginOn: true, tmuxPresent: false, userName: "x", otherDuoKeys: 2))
++        #expect(HostXPCWire.makeInboundControlMessage(sessionID: 1, message: result) == nil)
++    }
++
++    @Test func emptyOverlongOrNULLinesAreDropped() {
++        for bad in ["", String(repeating: "a", count: ControlMessage.maxTerminalKeyLineBytes + 1), Self.line + "\u{0}x"] {
++            #expect(HostXPCWire.makeInboundControlMessage(
++                sessionID: 1, message: .terminalKeyInstall(requestID: 1, keyLine: bad)) == nil)
++        }
++        // A tampered dictionary on the app side: out-of-range id, missing or overlong line.
++        let tampered = HostXPCWire.makeMessage(.inboundControl)
++        xpc_dictionary_set_uint64(tampered, "k", HostXPCWire.InboundControlKind.terminalKeyInstall.rawValue)
++        xpc_dictionary_set_uint64(tampered, "a", UInt64(UInt32.max) + 1)
++        HostXPCWire.setString(tampered, "str", Self.line)
++        #expect(HostXPCWire.decodeInboundControl(from: tampered) == nil)
++        let noLine = HostXPCWire.makeMessage(.inboundControl)
++        xpc_dictionary_set_uint64(noLine, "k", HostXPCWire.InboundControlKind.terminalKeyInstall.rawValue)
++        #expect(HostXPCWire.decodeInboundControl(from: noLine) == nil)
++        let long = HostXPCWire.makeMessage(.inboundControl)
++        xpc_dictionary_set_uint64(long, "k", HostXPCWire.InboundControlKind.terminalKeyInstall.rawValue)
++        HostXPCWire.setString(long, "str", String(repeating: "a", count: ControlMessage.maxTerminalKeyLineBytes + 1))
++        #expect(HostXPCWire.decodeInboundControl(from: long) == nil)
++    }
++}
++#endif
+diff --git a/Tests/WireTests/DisplayMessagesTests.swift b/Tests/WireTests/DisplayMessagesTests.swift
+index 7e8707f..9604729 100644
+--- a/Tests/WireTests/DisplayMessagesTests.swift
++++ b/Tests/WireTests/DisplayMessagesTests.swift
+@@ -36,7 +36,9 @@ import GlassActWire
+         #expect(ControlMessage.isKnownType(0x65) && ControlMessage.isKnownType(0x66))
+         // Duo Desktop build: 0x63 is SCREEN_LOCK (ScreenLockTests).
+         #expect(!ControlMessage.isKnownType(0x5F)
+-                && !ControlMessage.isKnownType(0x69) && !ControlMessage.isKnownType(0x70))
++                && !ControlMessage.isKnownType(0x69) && !ControlMessage.isKnownType(0x72))
++        // Duo Desktop build: 0x70-0x71 are TERMINAL_KEY_INSTALL / RESULT (TerminalKeyInstallTests).
++        #expect(ControlMessage.isKnownType(0x70) && ControlMessage.isKnownType(0x71))
+         #expect(WireCaps.displayList == 1 << 31)
+     }
+ 

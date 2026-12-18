@@ -20,7 +20,12 @@ enum AppAccess {
     private static let guardLock = NSLock()
     nonisolated(unsafe) private static var current: State = .locked
 
+    nonisolated(unsafe) private static var lockCount = 0
+
     static var state: State { guardLock.withLock { current } }
+    /// How many times the app has locked: a request started before a lock
+    /// stays retired after the unlock.
+    static var locks: Int { guardLock.withLock { lockCount } }
     static var isOpen: Bool { state == .open }
 
     /// Main thread. Posts `changed` (object: the new State) when it changes.
@@ -28,6 +33,7 @@ enum AppAccess {
         let changed = guardLock.withLock { () -> Bool in
             guard current != new else { return false }
             current = new
+            if new == .locked { lockCount += 1 }
             return true
         }
         if changed { NotificationCenter.default.post(name: Self.changed, object: new) }

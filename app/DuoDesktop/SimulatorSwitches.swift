@@ -36,6 +36,21 @@ enum SimulatorSwitches {
     /// `--ssh-says-windows` (README pictures): every SSH server's first line is read as Windows' own, so a terminal
     /// computer on a test server is treated as a PC (PowerShell on the top bar). Always false on a device.
     static let sshSaysWindows = args.contains("--ssh-says-windows")
+    /// `--wipe-this-device-items`: at launch, removes only the items that stay on
+    /// a phone (the this-phone marker and the SSH key), keeping every setting: a simulation of a restore onto a new
+    /// phone. Always false on a device.
+    static let wipeThisDeviceItems = args.contains("--wipe-this-device-items")
+    /// `--new-phone-add-all` (same pictures): the new-phone sheet presses Add to All 2 s after it shows (a headless
+    /// simulator cannot tap); it goes through the same queue as a tap.
+    static let newPhoneAddAll = args.contains("--new-phone-add-all")
+    /// `--type-phone-name NAME`: the "Name on Your Macs" field starts with NAME and
+    /// saves it as typing would (a headless simulator cannot type). Always nil on a device.
+    static let typePhoneName: String? = {
+        guard let i = args.firstIndex(of: "--type-phone-name"), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }()
+    /// The new-phone sheet stays down in runs that open a computer's settings or screen for a picture.
+    static var newPhoneSheetHeld: Bool { args.contains("--mac-settings") || args.contains("--open-computer") }
 
     /// `--rdp-prompt WHAT` with `--open-computer NAME` (simulator only, milestone 3 pictures): the PC's screen shows
     /// one prompt or failure message with made-up words, nothing connected. WHAT: password, trust, changed,
@@ -167,7 +182,9 @@ enum SimulatorSwitches {
 
     /// `--settings-at-end` (README pictures): a Mac's settings open scrolled to the end.
     static let settingsAtEnd = args.contains("--settings-at-end")
-    /// `--home-picker`: a Mac's settings open on the Home Network list (Touch ID clarity pictures).
+    /// `--settings-at-terminal-key`: scrolls to the Mac's Terminal key section.
+    static let settingsAtTerminalKey = args.contains("--settings-at-terminal-key")
+    /// `--home-picker`: a Mac's settings open on the Home Network list.
     static let openHomePicker = args.contains("--home-picker")
     /// `--app-lock-passed`: Require Touch ID on and already passed, for pictures (the simulator has no finger).
     static let appLockPassed = args.contains("--app-lock-passed")
@@ -262,8 +279,143 @@ enum SimulatorSwitches {
         }
     }
 
-    /// `--screen-tour`: once in session, the shape proof: choose screen 2, choose it again, open and close All Screens,
-    /// choose screen 1, choose 2 again; the log shows one decision per change.
+    /// `--dvorak-fixture` : once in a Glass Act session, types a short script through
+    /// the real paths, on the session's own door (`model.input`, an `InputGate`) through a fresh `SessionParts`, as
+    /// the session screen builds them: "hello" by `MacTypingView.insertText` (system-keyboard typing), "Hi!" on our
+    /// own keyboard (`TouchKeyboardModel` touch-down/lift), the band's Shift latch then "a" on our keyboard, then the
+    /// band's Copy (`KeyboardState.engine.sendShortcut`, as the band key calls it). `JetKVMLink`'s hooks are not
+    /// used. `--dvorak-fixture-zero-b C` (negative control): every event whose `b` is C's scalar leaves with `b` 0.
+    /// `--dvorak-fixture-hold C`: a last step that sends C's key down and never its up (a held press, for a later
+    /// order; not run unless asked). `--dvorak-fixture-own` : instead, the 26 letter keys of our keyboard in
+    /// frame order on the stored arrangement. Not in device builds.
+    @MainActor static var dvorakFixture: ((SessionModel) -> Void)? {
+        guard args.contains("--dvorak-fixture") else { return nil }
+        func arg(_ name: String) -> Character? {
+            guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+            return args[i + 1].first
+        }
+        let zeroB = arg("--dvorak-fixture-zero-b")
+        let hold = arg("--dvorak-fixture-hold")
+        let hardware = args.firstIndex(of: "--dvorak-fixture-hardware").flatMap { i in
+            i + 1 < args.count ? args[i + 1] : nil
+        }
+        return { model in
+            let parts: SessionParts
+            if let z = zeroB, let s = z.unicodeScalars.first {
+                parts = SessionParts(sink: DvorakFixtureZeroB(inner: model.input, scalar: Int(s.value)))
+                parts.keyboard.engine.sendsCharacters = true // the wrapper is not the InputGate; the rules are the same
+            } else {
+                parts = SessionParts(sink: model.input)
+            }
+            let engine = parts.keyboard.engine
+            let typing = MacTypingView()
+            typing.engine = engine
+            let touch = TouchKeyboardModel(engine: engine)
+            @MainActor func press(_ k: TouchKey) { touch.touchDown(k); touch.lifted(k) }
+            var steps: [(String, @MainActor () -> Void)] = [
+                ("insertText hello", { typing.insertText("hello") }),
+                ("own keyboard Hi!", {
+                    press(.shift); press(.char("h")); press(.char("i"))
+                    press(.page(.numbers)); press(.char("!")); press(.page(.letters))
+                }),
+                ("band Shift latch + a", { engine.tapModifier(.shift); press(.char("a")) }),
+                ("band Copy", { engine.sendShortcut(.copy) }),
+            ]
+            if let h = hold, let k = MacTyping.keys[h] {
+                steps.append(("held press \(h) (down, no up)", { engine.keyDown(k, text: h) }))
+            }
+            if let layout = hardware {
+                steps = dvorakFixtureHardwareSteps(layout: layout, typing: typing, model: model)
+            }
+            if args.contains("--dvorak-fixture-own") {
+                // Dvorak: the 26 letter keys of our keyboard in frame order (row by row, left to right), on the
+                // arrangement the model read from the stored setting; each key is the one whose touch area holds
+                // that frame's centre (sideways, 589 wide), pressed through `TouchKeyboardModel`.
+                let w: CGFloat = 589, s = TouchKeyboardLayout.Sizes.sideways
+                let frames = TouchKeyboardLayout.frames(.letters, width: w, sizes: s, arrangement: touch.arrangement)
+                let letters = frames.filter { if case .char = $0.key { true } else { false } }
+                    .sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+                let hits: [TouchKey] = letters.compactMap { item in
+                    let c = CGPoint(x: item.frame.midX, y: item.frame.midY)
+                    return frames.first { TouchKeyboardLayout.touchArea($0.frame, width: w, sizes: s).contains(c) }?.key
+                }
+                steps = [("own keyboard \(touch.arrangement.rawValue) letters, \(hits.count) keys", {
+                    for k in hits { press(k) }
+                })]
+            }
+            let spacing = hardware == nil ? 0.6 : 1.5
+            for (i, step) in steps.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2 + Double(i) * spacing) {
+                    MainActor.assumeIsolated {
+                        model.note("dvorak fixture step \(i): \(step.0)")
+                        step.1()
+                        if i == steps.count - 1 { withExtendedLifetime((parts, typing, touch)) {} }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `--dvorak-fixture-hardware us|dvorak` : instead of the typing script, hardware
+    /// keyboard presses through the same handler `MacTypingView`'s press overrides call (`typing.hardware`, with HID
+    /// usage, UIKit flags and `charactersIgnoringModifiers`, on the session parts' engine), as a phone with that
+    /// hardware layout would give them; committed text goes through the real `insertText`, as UIKit would. Each
+    /// press that UIKit would get back (not handled) is noted in the log. This is not UIKit delivering presses.
+    @MainActor private static func dvorakFixtureHardwareSteps(layout: String, typing: MacTypingView,
+                                                             model: SessionModel) -> [(String, @MainActor () -> Void)] {
+        let dvorak = layout == "dvorak"
+        // HID usages (USB HID Usage Tables): the key that types c, z and e on this hardware layout.
+        let c = dvorak ? 0x0C : 0x06, z = dvorak ? 0x38 : 0x1D, e = dvorak ? 0x07 : 0x08
+        let a = 0x04, left = 0x50, right = 0x4F, esc = 0x29, leftCommand = 0xE3
+        @MainActor func began(_ usage: Int, _ m: UIKeyModifierFlags, _ chars: String) {
+            let handled = typing.hardware.began(usage: usage, modifiers: m, charactersIgnoringModifiers: chars,
+                                                engine: typing.engine)
+            model.note("hardware down 0x\(String(usage, radix: 16)) \(chars): handled=\(handled)")
+        }
+        @MainActor func ended(_ usage: Int) {
+            model.note("hardware up 0x\(String(usage, radix: 16)): handled=\(typing.hardware.ended(usage: usage))")
+        }
+        @MainActor func tap(_ usage: Int, _ m: UIKeyModifierFlags, _ chars: String) { began(usage, m, chars); ended(usage) }
+        var cmdC: [(String, @MainActor () -> Void)] = [("hardware ⌘C", { tap(c, .command, "c") })]
+        if dvorak {
+            cmdC.append(("hardware ⌘ on the US-C key (types j)", { tap(0x06, .command, "j") }))
+        }
+        return cmdC + [
+            ("hardware ⌘⇧Z", { tap(z, [.command, .shift], "z") }),
+            ("hardware ⌃C", { tap(c, .control, "c") }),
+            ("hardware left arrow", { tap(left, [], "UIKeyInputLeftArrow") }),
+            ("hardware esc", { tap(esc, [], "UIKeyInputEscape") }),
+            ("hardware left arrow held 0.775 s", {
+                began(left, [], "UIKeyInputLeftArrow")
+                DispatchQueue.main.asyncAfter(deadline: .now() + MacKeyboardEngine.repeatDelay + 0.275) {
+                    MainActor.assumeIsolated { ended(left) }
+                }
+            }),
+            ("hardware right arrow cancelled", {
+                began(right, [], "UIKeyInputRightArrow")
+                model.note("hardware cancel 0x4f: handled=\(typing.hardware.cancelled(usage: right))")
+            }),
+            ("hardware ⌘ down, C down, ⌘ up, C up", {
+                began(leftCommand, .command, "")
+                began(c, .command, "c")
+                ended(leftCommand)
+                ended(c)
+            }),
+            ("hardware ⌥e then e, one insertText(é)", {
+                tap(e, .alternate, "e")
+                tap(e, [], "e")
+                typing.insertText("é")
+            }),
+            ("hardware a, then insertText(a)", {
+                began(a, [], "a")
+                typing.insertText("a")
+                ended(a)
+            }),
+        ]
+    }
+
+    /// `--screen-tour`: once in session, the shape proof: choose screen 2, choose it
+    /// again, open and close All Screens, choose screen 1, choose 2 again; the log shows one decision per change.
     @MainActor static var screenTour: ((SessionModel) -> Void)? {
         guard args.contains("--screen-tour") else { return nil }
         return { model in
@@ -377,6 +529,7 @@ enum SimulatorSwitches {
     static let holdKeyLook: String? = nil
     static let showAbout = false
     static let settingsAtEnd = false
+    static let settingsAtTerminalKey = false
     static let openHomePicker = false
     static let appLockPassed = false
     static let confirmLockOff = false
@@ -387,3 +540,15 @@ enum SimulatorSwitches {
     @MainActor static var inputDemo: ((SessionModel) -> Void)? { nil }
     #endif
 }
+
+#if targetEnvironment(simulator)
+/// Dvorak negative control only: passes every event on, with `b` set to 0 where it equals one scalar.
+final class DvorakFixtureZeroB: InputSink {
+    let inner: any InputSink
+    let scalar: Int
+    init(inner: any InputSink, scalar: Int) { self.inner = inner; self.scalar = scalar }
+    func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
+        inner.sendInput(kind: kind, x: x, y: y, a: a, b: b == scalar ? 0 : b)
+    }
+}
+#endif

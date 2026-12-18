@@ -200,10 +200,27 @@ enum TouchKeyboardLayout {
 
     private static func chars(_ s: String) -> [TouchKey] { s.map { .char($0) } }
 
+    /// The letters page's arrangement : QWERTY, or the Dvorak letter
+    /// order. Only the letters page changes; 123 and #+= are the same for both. Stored under `storageKey`; no stored
+    /// value means QWERTY. Nothing reads the iOS keyboard's own layout (iOS gives apps no public way).
+    enum Arrangement: String, CaseIterable, Identifiable {
+        case qwerty, dvorak
+        static let storageKey = "ownKeyboardArrangement"
+        var id: String { rawValue }
+        var title: String { self == .qwerty ? "QWERTY" : "Dvorak" }
+        static func stored(in defaults: UserDefaults = .standard) -> Arrangement {
+            defaults.string(forKey: storageKey).flatMap(Arrangement.init(rawValue:)) ?? .qwerty
+        }
+    }
+
     /// The three middle-row sets and the first two rows of each page (iPhone US). The symbols page's € £ ¥ • have
-    /// no US Mac key, so that row carries the US keys the other pages lack.
-    static func rows(_ page: Page) -> [[TouchKey]] {
+    /// no US Mac key, so that row carries the US keys the other pages lack. Dvorak's letters page: the Dvorak letter
+    /// order (its ' , . ; keys are on the 123 page already, as for QWERTY).
+    static func rows(_ page: Page, _ arrangement: Arrangement = .qwerty) -> [[TouchKey]] {
         switch page {
+        case .letters where arrangement == .dvorak:
+            return [chars("pyfgcrl"), chars("aoeuidhtns"), [.shift] + chars("qjkxbmwvz") + [.delete],
+                    [.page(.numbers), .space, .ret]]
         case .letters:
             return [chars("qwertyuiop"), chars("asdfghjkl"), [.shift] + chars("zxcvbnm") + [.delete],
                     [.page(.numbers), .space, .ret]]
@@ -217,13 +234,14 @@ enum TouchKeyboardLayout {
     }
 
     /// Every key's frame in a keyboard `width` points wide (origin at the keyboard's top-left).
-    static func frames(_ page: Page, width: CGFloat, sizes s: Sizes = .sideways) -> [(key: TouchKey, frame: CGRect)] {
+    static func frames(_ page: Page, width: CGFloat, sizes s: Sizes = .sideways,
+                       arrangement: Arrangement = .qwerty) -> [(key: TouchKey, frame: CGRect)] {
         let k = width / s.drawnWidth
         let kv = s.fixedHeights ? 1 : k
         var out: [(TouchKey, CGRect)] = []
         let inner = s.drawnWidth - 2 * s.side
         let keyW = s.keyW, gapX = s.gapX, side = s.side, wideKey = s.wideKey
-        for (r, row) in rows(page).enumerated() {
+        for (r, row) in rows(page, arrangement).enumerated() {
             let y = s.top + CGFloat(r) * s.pitchY
             var cells: [(TouchKey, CGFloat, CGFloat)] = [] // key, x, width (drawn units)
             switch r {
@@ -234,16 +252,17 @@ enum TouchKeyboardLayout {
                 for (i, key) in row.enumerated() { cells.append((key, x0 + CGFloat(i) * s.pitchX, keyW)) }
             case 2:
                 // ⇧ (or the page key) at the left, ⌫ at the right, the rest between: letters at the letter pitch,
-                // centred; the five punctuation keys share the space evenly (as the iPhone's 123 page).
+                // centred; the five punctuation keys share the space evenly (as the iPhone's 123 page). Letters
+                // that do not fit at the letter pitch (Dvorak's nine) share it evenly the same way.
                 cells.append((row[0], side, wideKey))
                 cells.append((row[row.count - 1], side + inner - wideKey, wideKey))
                 let mid = Array(row.dropFirst().dropLast())
                 let n = CGFloat(mid.count)
-                if page == .letters {
+                let room = inner - 2 * wideKey - 2 * gapX
+                if page == .letters && n * keyW + (n - 1) * gapX <= room {
                     let x0 = side + (inner - (n * keyW + (n - 1) * gapX)) / 2
                     for (i, key) in mid.enumerated() { cells.append((key, x0 + CGFloat(i) * s.pitchX, keyW)) }
                 } else {
-                    let room = inner - 2 * wideKey - 2 * gapX
                     let w = (room - (n - 1) * gapX) / n
                     for (i, key) in mid.enumerated() {
                         cells.append((key, side + wideKey + gapX + CGFloat(i) * (w + gapX), w))
@@ -275,12 +294,15 @@ final class TouchKeyboardModel {
     enum Shift: Equatable { case off, once, locked }
     var page: TouchKeyboardLayout.Page = .letters
     var shift: Shift = .off
+    /// The letters page's arrangement, read from the main menu's setting when the model is made.
+    var arrangement: TouchKeyboardLayout.Arrangement
     @ObservationIgnored private var lastShiftTap: TimeInterval = -10
     @ObservationIgnored let engine: MacKeyboardEngine
     static let doubleTap: TimeInterval = 0.35
 
-    init(engine: MacKeyboardEngine) {
+    init(engine: MacKeyboardEngine, defaults: UserDefaults = .standard) {
         self.engine = engine
+        arrangement = .stored(in: defaults)
         // `--hold-key-look ID` (simulator only, README pictures): that key is drawn pressed and stays so. Look only:
         // nothing is typed.
         if let id = SimulatorSwitches.holdKeyLook {
@@ -291,9 +313,11 @@ final class TouchKeyboardModel {
     }
 
     /// The Mac key a character key sends now (capital with shift on the letters page).
-    func macKey(for c: Character) -> MacKey? {
-        let ch = (page == .letters && shift != .off) ? Character(c.uppercased()) : c
-        return MacTyping.keys[ch]
+    func macKey(for c: Character) -> MacKey? { MacTyping.keys[character(for: c)] }
+
+    /// The character a character key types now: shift and caps folded in (capital on the letters page).
+    func character(for c: Character) -> Character {
+        (page == .letters && shift != .off) ? Character(c.uppercased()) : c
     }
 
     func label(_ key: TouchKey) -> String {
@@ -374,7 +398,7 @@ final class TouchKeyboardModel {
         switch key {
         case let .char(c):
             guard onKey, let k = macKey(for: c) else { return }
-            engine.keyDown(k)
+            engine.keyDown(k, text: character(for: c))
             engine.keyUp(k)
             if shift == .once { shift = .off }
             // The iPhone goes back to letters after a quote or apostrophe on the 123 page; ours stays (Mac typing).
@@ -402,7 +426,7 @@ struct TouchKeyboardView: View {
     var shownPressed: Set<String> = []
 
     var body: some View {
-        let frames = TouchKeyboardLayout.frames(model.page, width: width, sizes: sizes)
+        let frames = TouchKeyboardLayout.frames(model.page, width: width, sizes: sizes, arrangement: model.arrangement)
         // Upright on a normal iPhone each key also takes the half gaps around it (`touchArea`); sideways, as before,
         // only the key itself.
         let grows = sizes.fixedHeights

@@ -546,8 +546,9 @@ final class MacKeyboardEngine {
     private(set) var latches: [KeyMap.Modifier: Latch] = [:]
     /// The Apps key has opened the Mac's app switcher: Command is down on the Mac until it is picked or let go.
     private(set) var switcherOpen = false
-    /// Keys down now (key id → code and the flags sent with its down).
-    private(set) var held: [String: (code: UInt16, flags: UInt32)] = [:]
+    /// Keys down now (key id → code, the flags and the character field `b` sent with its down; its repeats and up
+    /// carry the same `b`).
+    private(set) var held: [String: (code: UInt16, flags: UInt32, b: Int)] = [:]
     /// Modifier keys pressed for latches during the current key or click.
     private var modifiersDown: [KeyMap.Modifier] = []
     var onChange: (() -> Void)?
@@ -557,6 +558,11 @@ final class MacKeyboardEngine {
     var target: KeyTarget = .mac
     /// The modifier the Apps key holds down for the app switcher: ⌘ (⌘Tab) on a Mac, ⌥ (Alt+Tab) on a PC.
     var switcherModifier: KeyMap.Modifier { target == .windows ? .option : .command }
+    /// A Glass Act session (`SessionParts`, the sink is the session's `InputGate`): typed characters and the band's
+    /// letter shortcuts also say which character they mean, in INPUT's `b` (plan "The two kinds of `b`"), so a
+    /// patched Host types it on the Mac's own layout (Dvorak). Off for JetKVM and Remote Desktop, whose keys stay
+    /// exactly as before (`b` = 0 always).
+    var sendsCharacters = false
 
     init(sink: any InputSink) { self.sink = sink }
 
@@ -637,7 +643,9 @@ final class MacKeyboardEngine {
         if changed { onChange?() }
     }
 
-    func keyDown(_ key: MacKey) {
+    /// `text`: the character this press types (typed text and our own keyboard's characters); nil for every other
+    /// key, which is sent by position only.
+    func keyDown(_ key: MacKey, text: Character? = nil) {
         guard case .key = key.role, held[key.id] == nil else { return }
         // Return while the switcher is open picks the highlighted app: Command up, no Return sent.
         if switcherOpen, held.isEmpty, key.id == MacKeyboardLayout.returnKey.id {
@@ -646,19 +654,48 @@ final class MacKeyboardEngine {
         }
         let modifierFlags = held.isEmpty ? pressLatchedModifiers() : activeModifiers.eventFlags | baseFlags
         let flags = modifierFlags | key.ownFlags
-        held[key.id] = (key.code, flags)
-        send(InputKind.keyDown, code: key.code, flags: flags)
+        let b = characterField(text, key: key)
+        held[key.id] = (key.code, flags, b)
+        send(InputKind.keyDown, code: key.code, flags: flags, b: b)
     }
+
+    /// INPUT's `b` for a key down, by the plan's contract ("The two kinds of `b`", app rules): 0 (by position) for a
+    /// key with no character, for space, return and tab, outside a Glass Act session, and for a character made of
+    /// more than one scalar. With no modifier latched or held down and the app switcher closed, the character itself (completed
+    /// text, `b` > 0). Otherwise a chord: minus the base character for a letter (lowercase) or a digit, 0 for any
+    /// other character.
+    private func characterField(_ text: Character?, key: MacKey) -> Int {
+        guard sendsCharacters, let text, text.unicodeScalars.count == 1, let s = text.unicodeScalars.first,
+              !Self.positionalKeyIDs.contains(key.id) else { return 0 }
+        // A band modifier still held down (pressed for a held key, its latch since turned off) counts as a latch.
+        let chord = !activeModifiers.isEmpty || !modifiersDown.isEmpty || switcherOpen
+        guard chord else { return Int(s.value) }
+        guard s.isASCII else { return 0 }
+        if ("a"..."z").contains(s) || ("0"..."9").contains(s) { return -Int(s.value) }
+        if ("A"..."Z").contains(s) { return -Int(s.value + 32) }
+        return 0
+    }
+
+    private static let positionalKeyIDs: Set<String> = [
+        MacKeyboardLayout.space.id, MacKeyboardLayout.returnKey.id, MacKeyboardLayout.tab.id,
+    ]
+
+    /// The base letter of each band letter shortcut on a Mac (Redo is base "z" with Command-Shift).
+    static let shortcutBaseLetters: [String: Character] = [
+        MacShortcut.copy.id: "c", MacShortcut.paste.id: "v", MacShortcut.cut.id: "x", MacShortcut.undo.id: "z",
+        MacShortcut.redo.id: "z", MacShortcut.selectAll.id: "a", MacShortcut.save.id: "s", MacShortcut.find.id: "f",
+        MacShortcut.closeWindow.id: "w", MacShortcut.quit.id: "q",
+    ]
 
     /// One repeat of a held key: another key down, as macOS's own repeat.
     func keyRepeat(_ key: MacKey) {
         guard key.repeats, let h = held[key.id] else { return }
-        send(InputKind.keyDown, code: h.code, flags: h.flags)
+        send(InputKind.keyDown, code: h.code, flags: h.flags, b: h.b)
     }
 
     func keyUp(_ key: MacKey) {
         guard let h = held.removeValue(forKey: key.id) else { return }
-        send(InputKind.keyUp, code: h.code, flags: h.flags)
+        send(InputKind.keyUp, code: h.code, flags: h.flags, b: h.b)
         if held.isEmpty { releaseLatchedModifiers() }
         // Escape cancels the switcher on the Mac; then Command goes up.
         if key.id == MacKeyboardLayout.escape.id, held.isEmpty { closeAppSwitcher() }
@@ -682,8 +719,12 @@ final class MacKeyboardEngine {
             send(InputKind.keyDown, code: code, flags: flags)
             pressed.append(m)
         }
-        send(InputKind.keyDown, code: s.code, flags: flags | s.keyFlags)
-        send(InputKind.keyUp, code: s.code, flags: flags | s.keyFlags)
+        // A chord with its base letter (`b` < 0) for the Mac's letter shortcuts in a Glass Act session; the Windows
+        // shortcuts and every other key go by position.
+        let base = (sendsCharacters && target == .mac) ? Self.shortcutBaseLetters[s.id] : nil
+        let b = base?.unicodeScalars.first.map { -Int($0.value) } ?? 0
+        send(InputKind.keyDown, code: s.code, flags: flags | s.keyFlags, b: b)
+        send(InputKind.keyUp, code: s.code, flags: flags | s.keyFlags, b: b)
         for m in pressed.reversed() {
             flags &= ~m.eventFlags
             if let code = m.keyCode { send(InputKind.keyUp, code: code, flags: flags) }
@@ -726,10 +767,64 @@ final class MacKeyboardEngine {
         }
     }
 
+    /// Hardware keyboard presses sent by `HardwareKeys` , by HID usage: code, flags and `b` as sent on
+    /// the down, so the up repeats them. Kept here, with the band's held keys, so `releaseAll` lets them go too.
+    private(set) var hardwareHeld: [Int: (code: UInt16, flags: UInt32, b: Int)] = [:]
+
+    /// Runs `fire` once after `delay` seconds on the main thread; the returned closure cancels it. A real timer in
+    /// the app; tests put in their own clock so they do not sleep .
+    var scheduleHardwareRepeat: (TimeInterval, @escaping () -> Void) -> (() -> Void) = { delay, fire in
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in fire() }
+        return { timer.invalidate() }
+    }
+
+    /// A held hardware press that repeats : its pending tick's cancel, and a number unique to the
+    /// press, so a tick left over from an earlier press (or from before a release-all) sends nothing.
+    private var hardwareRepeats: [Int: (press: Int, cancel: () -> Void)] = [:]
+    private var hardwarePressCount = 0
+
+    /// A hardware press goes down to the Mac. False if that usage is already down. `repeats`: while it is held,
+    /// after `repeatDelay` and then every `repeatInterval`, the same down again (`hardwareRepeat`), as the band's
+    /// repeating keys and macOS's own key repeat.
+    func hardwareDown(usage: Int, code: UInt16, flags: UInt32, b: Int, repeats: Bool = false) -> Bool {
+        guard hardwareHeld[usage] == nil else { return false }
+        hardwareHeld[usage] = (code, flags, b)
+        send(InputKind.keyDown, code: code, flags: flags, b: b)
+        if repeats {
+            hardwarePressCount += 1
+            scheduleHardwareRepeatTick(usage: usage, press: hardwarePressCount, after: Self.repeatDelay)
+        }
+        return true
+    }
+
+    private func scheduleHardwareRepeatTick(usage: Int, press: Int, after delay: TimeInterval) {
+        let cancel = scheduleHardwareRepeat(delay) { [weak self] in self?.hardwareRepeat(usage: usage, press: press) }
+        hardwareRepeats[usage] = (press, cancel)
+    }
+
+    /// One repeat of a held hardware press: the stored down again (code, flags and `b` as sent on the down, never
+    /// re-read), then the next tick. Nothing if the press is no longer held or this tick belongs to an earlier one.
+    private func hardwareRepeat(usage: Int, press: Int) {
+        guard let r = hardwareRepeats[usage], r.press == press, let h = hardwareHeld[usage] else { return }
+        send(InputKind.keyDown, code: h.code, flags: h.flags, b: h.b)
+        scheduleHardwareRepeatTick(usage: usage, press: press, after: Self.repeatInterval)
+    }
+
+    /// A hardware press comes up: its repeat stops and its stored down is sent up once. False if it is not held
+    /// (never sent, or already let go by `releaseAll`); then nothing is sent.
+    @discardableResult
+    func hardwareUp(usage: Int) -> Bool {
+        hardwareRepeats.removeValue(forKey: usage)?.cancel()
+        guard let h = hardwareHeld.removeValue(forKey: usage) else { return false }
+        send(InputKind.keyUp, code: h.code, flags: h.flags, b: h.b)
+        return true
+    }
+
     /// Lifts everything: the view is going away, the app is leaving the foreground, or the session ended.
     func releaseAll() {
         for (_, h) in held { send(InputKind.keyUp, code: h.code, flags: 0) }
         held.removeAll()
+        for usage in hardwareHeld.keys.sorted() { hardwareUp(usage: usage) }
         releaseLatchedModifiers()
         closeAppSwitcher()
         if latches.values.contains(where: { $0 != .off }) {
@@ -744,7 +839,7 @@ final class MacKeyboardEngine {
         return Int(((duration - repeatDelay) / repeatInterval).rounded(.down)) + 1
     }
 
-    private func send(_ kind: UInt8, code: UInt16, flags: UInt32) {
-        sink.sendInput(kind: kind, x: Int(code), y: 0, a: Int(Int32(bitPattern: flags)), b: 0)
+    private func send(_ kind: UInt8, code: UInt16, flags: UInt32, b: Int = 0) {
+        sink.sendInput(kind: kind, x: Int(code), y: 0, a: Int(Int32(bitPattern: flags)), b: b)
     }
 }

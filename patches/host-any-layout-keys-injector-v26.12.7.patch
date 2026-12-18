@@ -1,0 +1,575 @@
+diff --git a/Sources/GlassActShare/HostInputInjector.swift b/Sources/GlassActShare/HostInputInjector.swift
+index 9afa92b..72dc50f 100644
+--- a/Sources/GlassActShare/HostInputInjector.swift
++++ b/Sources/GlassActShare/HostInputInjector.swift
+@@ -106,10 +106,31 @@ public final class HostInputInjector: @unchecked Sendable {
+     private var heldClickState: Int64 = 1
+     private var loggedFirstInject = false
+ 
++    /// Duo Desktop build (any keyboard layout): what one open press, keyed by
++    /// its incoming key code (`x`), resolved to on its down. Repeats, the up and
++    /// every release use this, never a new lookup.
++    public enum ResolvedPress: Equatable, Sendable {
++        /// Post this key. `chord`: the flags came from the viewer (`b` < 0);
++        /// otherwise they are the layout's own Shift/Option for the text.
++        case key(code: CGKeyCode, flags: UInt32, chord: Bool)
++        /// Type this text on down and repeat; the up posts nothing.
++        case unicode([UInt16])
++        /// Post nothing on down, repeat or up.
++        case nothing
++    }
++
++    /// The table for the Mac's current layout, or nil (keys that carry a
++    /// character then take today's path).
++    private let layoutTable: @Sendable () -> LayoutKeyTable?
++    /// Open presses that carried a character, by incoming key code.
++    public private(set) var resolvedPresses: [Int: ResolvedPress] = [:]
++
+     public init(sink: any InputEventSink = CGEventInputSink(),
+-                ensureTrusted: (@Sendable () -> Bool)? = nil) {
++                ensureTrusted: (@Sendable () -> Bool)? = nil,
++                layoutTable: (@Sendable () -> LayoutKeyTable?)? = nil) {
+         self.sink = sink
+         self.ensureTrusted = ensureTrusted ?? { sink.isTrusted }
++        self.layoutTable = layoutTable ?? { LiveKeyboardLayout.shared.table() }
+     }
+ 
+     public var hasHeldInput: Bool {
+@@ -181,6 +202,9 @@ public final class HostInputInjector: @unchecked Sendable {
+         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
+             sink.postScroll(pixels: kind == 7, deltaX: Int32(a), deltaY: Int32(b))
+         case 5, 6: // key down / up
++            // Duo Desktop build: a key that carries a character (`b` ≠ 0).
++            if injectResolvedKey(down: kind == 5, code: canvasX, a: a, b: b,
++                                 onTextFocusPoke: onTextFocusPoke) { break }
+             // A down for a key already down is the Viewer's key repeat: mark it
+             // one, as a keyboard's repeats are (and Screen Sharing's), so apps
+             // and VMs don't read it as a fresh press.
+@@ -198,6 +222,56 @@ public final class HostInputInjector: @unchecked Sendable {
+         }
+     }
+ 
++    /// A key that carries a character (`b` ≠ 0 on its down), by one press start
++    /// to end: the down resolves it on the Mac's current layout and keeps the
++    /// answer; a repeat reuses it; the up releases what it resolved to.
++    /// False (nothing done) for a key that takes today's path: `b` = 0 on a new
++    /// press, a down for a press already open without a character, an up of
++    /// such a press, or a resolution of `.positional`.
++    private func injectResolvedKey(down: Bool, code incoming: Int, a: Int, b: Int,
++                                   onTextFocusPoke: () -> Void) -> Bool {
++        let rawFlags = UInt32(bitPattern: Int32(truncatingIfNeeded: a))
++        let repeated = down && keysDown.contains(incoming)
++        let press: ResolvedPress
++        if let open = resolvedPresses[incoming] {
++            press = open
++        } else {
++            guard down, b != 0, !repeated else { return false }
++            switch layoutTable()?.resolve(b: Int32(truncatingIfNeeded: b), flags: rawFlags) ?? .positional {
++            case .positional:
++                return false
++            case let .key(code, flags):
++                press = .key(code: code, flags: flags, chord: b < 0)
++            case let .unicodeText(text):
++                press = .unicode(Array(text.utf16))
++            case .nothing:
++                press = .nothing
++            }
++        }
++        if down {
++            keysDown.insert(incoming)
++            resolvedPresses[incoming] = press
++        } else {
++            keysDown.remove(incoming)
++            resolvedPresses[incoming] = nil
++            onTextFocusPoke()
++        }
++        switch press {
++        case let .key(code, flags, chord):
++            // A chord merges the modifier keys this viewer holds, as today's
++            // path does (the up carries the up's own flags, as today); text
++            // posts exactly the layout's Shift/Option.
++            let posted = chord && !down ? rawFlags : flags
++            sink.postKey(code: code, keyDown: down, repeated: repeated,
++                         rawFlags: posted, heldKeyCodes: keysDown)
++        case let .unicode(units):
++            if down { sink.postUnicodeChunk(units) }
++        case .nothing:
++            break
++        }
++        return true
++    }
++
+     /// `TEXT_INPUT` → Unicode key events (20 UTF-16 units per event, the most
+     /// apps take at once; never splitting a surrogate pair). Newlines and tabs
+     /// press Return (36) and Tab (48), so forms submit and fields advance the
+@@ -249,11 +323,17 @@ public final class HostInputInjector: @unchecked Sendable {
+         let hadMouse = mouseButtonsDown != 0
+         defer {
+             keysDown.removeAll()
++            resolvedPresses.removeAll()
+             mouseButtonsDown = 0
+         }
+         guard (releasedKeys > 0 || hadMouse), sink.isTrusted else { return (0, false) }
+         for code in keysDown {
+-            sink.postKeyRelease(code: CGKeyCode(code))
++            // A press that carried a character releases what it resolved to.
++            switch resolvedPresses[code] {
++            case nil: sink.postKeyRelease(code: CGKeyCode(code))
++            case let .key(resolved, _, _)?: sink.postKeyRelease(code: resolved)
++            case .unicode?, .nothing?: break
++            }
+         }
+         let at = sink.currentPointerLocation() ?? .zero
+         for (bit, type, button) in [(0, CGEventType.leftMouseUp, CGMouseButton.left),
+diff --git a/Sources/GlassActShare/HostShareServer.swift b/Sources/GlassActShare/HostShareServer.swift
+index 0c7c74e..639b7c1 100644
+--- a/Sources/GlassActShare/HostShareServer.swift
++++ b/Sources/GlassActShare/HostShareServer.swift
+@@ -436,6 +436,9 @@ public final class HostShareServer: @unchecked Sendable {
+         if options.capabilities.contains(.singleWindow) { _ = windowController }
+         if options.capabilities.contains(.textFocus) { _ = textFocusWatch }
+         if options.capabilities.contains(.remoteUnlock) { _ = remoteUnlock }
++        // Duo Desktop build: read the Mac's keyboard layout here, on the main
++        // thread, for keys that carry a character (rebuilt on input source changes).
++        if options.capabilities.contains(.input) { LiveKeyboardLayout.shared.start() }
+         guard !isListening else { return }
+         if options.requireScreenRecordingPreflight, !CGPreflightScreenCaptureAccess() {
+             emitStatus("needs Screen Recording — grant Glass Act in System Settings › Privacy, then reopen")
+diff --git a/Sources/GlassActShare/LiveKeyboardLayout.swift b/Sources/GlassActShare/LiveKeyboardLayout.swift
+new file mode 100644
+index 0000000..558e39e
+--- /dev/null
++++ b/Sources/GlassActShare/LiveKeyboardLayout.swift
+@@ -0,0 +1,59 @@
++// Duo Desktop build (any keyboard layout): the Mac's current keyboard layout,
++// read on the main thread and handed to the input injector on its own queue.
++//
++// The Text Input Sources calls must run on the main thread, and the injector
++// runs on the engine's serial queue (which the main thread sometimes waits on),
++// so the injector never asks the system itself: it reads the table last built
++// here. The table is built once at start and rebuilt on the system's notice
++// that the selected input source changed
++// (`kTISNotifySelectedKeyboardInputSourceChanged`). Until the first read is done
++// there is no table, and keys that carry a character take today's path.
++//
++// Quiet: nothing here logs or prints.
++
++#if os(macOS)
++import Carbon.HIToolbox
++import Foundation
++
++public final class LiveKeyboardLayout: @unchecked Sendable {
++    public static let shared = LiveKeyboardLayout()
++
++    private let lock = NSLock()
++    private var current: LayoutKeyTable?
++    private var started = false
++    private let cache = LayoutKeyResolverCache()
++    private var observer: (any NSObjectProtocol)?
++
++    public init() {}
++
++    /// Any thread. The table for the layout last read, or nil before the first
++    /// read (or when the current layout has no usable `uchr` data).
++    public func table() -> LayoutKeyTable? {
++        lock.lock(); defer { lock.unlock() }
++        return current
++    }
++
++    /// Main thread. Reads the current layout and starts listening for input
++    /// source changes. Once only; later calls do nothing.
++    public func start() {
++        lock.lock()
++        let first = !started
++        started = true
++        lock.unlock()
++        guard first else { return }
++        refresh()
++        observer = DistributedNotificationCenter.default().addObserver(
++            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
++            object: nil, queue: .main
++        ) { [weak self] _ in
++            self?.refresh()
++        }
++    }
++
++    /// Main thread. Rebuilds the table for the current layout.
++    public func refresh() {
++        let table = LayoutKeyTable.currentLayout().flatMap { cache.table(sourceID: $0.id, layoutData: $0.data) }
++        lock.lock(); current = table; lock.unlock()
++    }
++}
++#endif
+diff --git a/Tests/ShareTests/HeldKeyBaselineTests.swift b/Tests/ShareTests/HeldKeyBaselineTests.swift
+new file mode 100644
+index 0000000..81d3378
+--- /dev/null
++++ b/Tests/ShareTests/HeldKeyBaselineTests.swift
+@@ -0,0 +1,79 @@
++import CoreGraphics
++import GlassActShare
++import Testing
++
++/// Duo Desktop build: a fixed sequence of `b` = 0 key events (keys, modifiers,
++/// a repeat, ups, a release at the end) and the exact events the injector posts
++/// for it. Uses only the injector's long-standing interface, so the same test
++/// runs unchanged on the unpatched Host and on the patched one; both must post
++/// exactly this list.
++@Suite struct HeldKeyBaselineTests {
++    enum Event: Equatable {
++        case key(code: CGKeyCode, down: Bool, repeated: Bool, rawFlags: UInt32, held: Set<Int>)
++        case keyPress(CGKeyCode)
++        case unicode([UInt16])
++        case keyRelease(CGKeyCode)
++        case other
++    }
++
++    final class FakeSink: InputEventSink, @unchecked Sendable {
++        var isTrusted = true
++        var events: [Event] = []
++        func currentPointerLocation() -> CGPoint? { .zero }
++        func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) { events.append(.other) }
++        func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32) { events.append(.other) }
++        func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
++            events.append(.key(code: code, down: keyDown, repeated: repeated, rawFlags: rawFlags, held: heldKeyCodes))
++        }
++        func postKeyPress(code: CGKeyCode) { events.append(.keyPress(code)) }
++        func postUnicodeChunk(_ utf16: [UInt16]) { events.append(.unicode(utf16)) }
++        func postKeyRelease(code: CGKeyCode) { events.append(.keyRelease(code)) }
++    }
++
++    @Test func positionalKeysPostExactlyThis() {
++        let sink = FakeSink()
++        let injector = HostInputInjector(sink: sink)
++        let scope = CaptureScopeState.Snapshot(singleWindowID: 0, sharedDisplayID: 1, captureActive: true,
++                                               contentOrigin: .zero, pixelScale: 1, captureWidth: 100, captureHeight: 100)
++        let shift = 1 << 17, command = 1 << 20
++        // (kind, x, a)
++        let sequence: [(Int, Int, Int)] = [
++            (5, 4, 0), (6, 4, 0),                   // h
++            (5, 56, shift), (5, 4, shift),          // Shift down, H
++            (5, 4, shift), (6, 4, shift),           // repeat, up
++            (6, 56, 0),                             // Shift up
++            (5, 55, command), (5, 8, command),      // ⌘ down, C
++            (6, 8, 0), (6, 55, 0),                  // zero-flag cleanup ups
++            (5, 53, 0), (6, 53, 0),                 // Esc
++            (5, 123, 0x800000 | 0x200000),          // ← with fn and keypad, held
++            (5, 58, 1 << 19),                       // ⌥ held
++        ]
++        for (kind, x, a) in sequence {
++            injector.inject(kind: kind, canvasX: x, canvasY: 0, a: a, b: 0, scope: scope, mappingScale: 1)
++        }
++        injector.releaseHeldInput()
++        let h = UInt32(shift), c = UInt32(command)
++        let expected: [Event] = [
++            .key(code: 4, down: true, repeated: false, rawFlags: 0, held: [4]),
++            .key(code: 4, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 56, down: true, repeated: false, rawFlags: h, held: [56]),
++            .key(code: 4, down: true, repeated: false, rawFlags: h, held: [56, 4]),
++            .key(code: 4, down: true, repeated: true, rawFlags: h, held: [56, 4]),
++            .key(code: 4, down: false, repeated: false, rawFlags: h, held: [56]),
++            .key(code: 56, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 55, down: true, repeated: false, rawFlags: c, held: [55]),
++            .key(code: 8, down: true, repeated: false, rawFlags: c, held: [55, 8]),
++            .key(code: 8, down: false, repeated: false, rawFlags: 0, held: [55]),
++            .key(code: 55, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 53, down: true, repeated: false, rawFlags: 0, held: [53]),
++            .key(code: 53, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 123, down: true, repeated: false, rawFlags: 0xA00000, held: [123]),
++            .key(code: 58, down: true, repeated: false, rawFlags: 0x80000, held: [123, 58]),
++        ]
++        #expect(Array(sink.events.prefix(expected.count)) == expected)
++        // The release: both held keys, in either order (a set), and nothing else.
++        #expect(Set(sink.events.dropFirst(expected.count).map { "\($0)" })
++                == ["keyRelease(123)", "keyRelease(58)"])
++        #expect(sink.events.count == expected.count + 2)
++    }
++}
+diff --git a/Tests/ShareTests/LayoutKeyInjectorTests.swift b/Tests/ShareTests/LayoutKeyInjectorTests.swift
+new file mode 100644
+index 0000000..2be2221
+--- /dev/null
++++ b/Tests/ShareTests/LayoutKeyInjectorTests.swift
+@@ -0,0 +1,282 @@
++#if os(macOS)
++import CoreGraphics
++import Foundation
++import GlassActCore
++import GlassActShare
++@testable import GlassActTransport
++import GlassActWire
++import Testing
++import XPC
++
++/// Duo Desktop build (any keyboard layout): `HostInputInjector` with keys that
++/// carry a character (INPUT `b` ≠ 0). One press, start to end: the down
++/// resolves on the layout in use; repeats, the up and every release use that
++/// answer, even after the layout changes. Layout changes are simulated by
++/// swapping the table the injector is given; the Mac's input source is never
++/// touched. Expected key codes are written by hand (Apple's layouts).
++@Suite(.serialized) @MainActor struct LayoutKeyInjectorTests {
++    enum Event: Equatable {
++        case key(code: CGKeyCode, down: Bool, repeated: Bool, rawFlags: UInt32, held: Set<Int>)
++        case keyPress(CGKeyCode)
++        case unicode([UInt16])
++        case keyRelease(CGKeyCode)
++        case other
++    }
++
++    final class FakeSink: InputEventSink, @unchecked Sendable {
++        var isTrusted = true
++        var events: [Event] = []
++        func currentPointerLocation() -> CGPoint? { .zero }
++        func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) { events.append(.other) }
++        func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32) { events.append(.other) }
++        func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
++            events.append(.key(code: code, down: keyDown, repeated: repeated, rawFlags: rawFlags, held: heldKeyCodes))
++        }
++        func postKeyPress(code: CGKeyCode) { events.append(.keyPress(code)) }
++        func postUnicodeChunk(_ utf16: [UInt16]) { events.append(.unicode(utf16)) }
++        func postKeyRelease(code: CGKeyCode) { events.append(.keyRelease(code)) }
++    }
++
++    /// The layout the injector sees; tests swap it to simulate an input source change.
++    final class LayoutBox: @unchecked Sendable {
++        var table: LayoutKeyTable?
++    }
++
++    static let shift: UInt32 = 1 << 17
++    static let option: UInt32 = 1 << 19
++    static let command: UInt32 = 1 << 20
++
++    let scope = CaptureScopeState.Snapshot(singleWindowID: 0, sharedDisplayID: 1, captureActive: true,
++                                           contentOrigin: .zero, pixelScale: 1, captureWidth: 100, captureHeight: 100)
++
++    static func table(_ id: String) throws -> LayoutKeyTable {
++        let data = try #require(LayoutKeyTable.layoutData(forInputSourceID: id), "no layout \(id)")
++        // Keyboard type 40 (ANSI), as the M1a tables were checked.
++        return try #require(LayoutKeyTable(sourceID: id, layoutData: data, keyboardType: 40), "unusable \(id)")
++    }
++
++    func make() -> (FakeSink, LayoutBox, HostInputInjector) {
++        let sink = FakeSink()
++        let box = LayoutBox()
++        let injector = HostInputInjector(sink: sink, ensureTrusted: { true }, layoutTable: { box.table })
++        return (sink, box, injector)
++    }
++
++    func key(_ injector: HostInputInjector, down: Bool, x: Int, a: UInt32 = 0, b: Int32) {
++        injector.inject(kind: down ? 5 : 6, canvasX: x, canvasY: 0, a: Int(Int32(bitPattern: a)), b: Int(b),
++                        scope: scope, mappingScale: 1)
++    }
++
++    // Hand-written: on Dvorak the key that types "c" is 34 (US "i"); on US it is 8.
++
++    /// Acceptance 1: the layout changes between down, repeat and up; the repeat
++    /// posts the same resolved key and the up releases it. A new press after
++    /// the change resolves on the new layout.
++    @Test func layoutChangeMidPressKeepsTheResolvedKey() throws {
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.Dvorak")
++        key(injector, down: true, x: 8, b: 99)                 // "c", incoming US C
++        #expect(injector.resolvedPresses[8] == .key(code: 34, flags: 0, chord: false))
++        box.table = try Self.table("com.apple.keylayout.US")   // input source changes
++        key(injector, down: true, x: 8, b: 99)                 // repeat
++        #expect(injector.isReleaseOfHeldInput(kind: 6, canvasX: 8, button: 0))
++        box.table = try Self.table("com.apple.keylayout.Colemak")
++        key(injector, down: false, x: 8, b: 99)                // up
++        #expect(injector.resolvedPresses.isEmpty)
++        #expect(!injector.hasHeldInput)
++        box.table = try Self.table("com.apple.keylayout.US")
++        key(injector, down: true, x: 8, b: 99)                 // a new press: US
++        key(injector, down: false, x: 8, b: 99)
++        #expect(sink.events == [
++            .key(code: 34, down: true, repeated: false, rawFlags: 0, held: [8]),
++            .key(code: 34, down: true, repeated: true, rawFlags: 0, held: [8]),
++            .key(code: 34, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 8, down: true, repeated: false, rawFlags: 0, held: [8]),
++            .key(code: 8, down: false, repeated: false, rawFlags: 0, held: []),
++        ])
++    }
++
++    /// Completed text keeps the layout's Shift on repeat and up, not the
++    /// viewer's: French "&" is key 18 with no Shift though `a` carries Shift.
++    @Test func textPressKeepsItsResolvedFlags() throws {
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.French")
++        key(injector, down: true, x: 26, a: Self.shift, b: 38)  // "&", US Shift-7
++        key(injector, down: true, x: 26, a: Self.shift, b: 38)
++        key(injector, down: false, x: 26, a: 0, b: 38)
++        #expect(sink.events == [
++            .key(code: 18, down: true, repeated: false, rawFlags: 0, held: [26]),
++            .key(code: 18, down: true, repeated: true, rawFlags: 0, held: [26]),
++            .key(code: 18, down: false, repeated: false, rawFlags: 0, held: []),
++        ])
++    }
++
++    /// Acceptance 2: a denied or paused-session release (the policy gate lets a
++    /// key-up through when `isReleaseOfHeldInput` says it releases held input,
++    /// then `inject` runs it), and a disconnect (`releaseHeldInput`, also used
++    /// when the viewer turns View Only) release the resolved key, not the
++    /// incoming `x`, and clear the mapping; a second release posts nothing.
++    @Test func cleanupReleasesTheResolvedKey() throws {
++        // Disconnect.
++        do {
++            let (sink, box, injector) = make()
++            box.table = try Self.table("com.apple.keylayout.Dvorak")
++            key(injector, down: true, x: 8, b: 99)
++            box.table = try Self.table("com.apple.keylayout.US")
++            let first = injector.releaseHeldInput()
++            #expect(first.keys == 1)
++            #expect(injector.resolvedPresses.isEmpty)
++            let second = injector.releaseHeldInput()
++            #expect(second.keys == 0)
++            key(injector, down: false, x: 8, b: 99)             // a late up after the release
++            #expect(sink.events == [
++                .key(code: 34, down: true, repeated: false, rawFlags: 0, held: [8]),
++                .keyRelease(34),
++                // The late up is today's positional up of an unheld key.
++                .key(code: 8, down: false, repeated: false, rawFlags: 0, held: []),
++            ])
++        }
++        // Denied / paused: the gate admits the up as a release of held input.
++        do {
++            let (sink, box, injector) = make()
++            box.table = try Self.table("com.apple.keylayout.Dvorak")
++            key(injector, down: true, x: 8, a: Self.command, b: -99)   // ⌘ + base "c"
++            box.table = try Self.table("com.apple.keylayout.US")
++            #expect(injector.isReleaseOfHeldInput(kind: 6, canvasX: 8, button: 0))
++            key(injector, down: false, x: 8, a: 0, b: -99)
++            #expect(injector.resolvedPresses.isEmpty)
++            #expect(!injector.isReleaseOfHeldInput(kind: 6, canvasX: 8, button: 0))
++            #expect(injector.releaseHeldInput().keys == 0)
++            #expect(sink.events == [
++                .key(code: 34, down: true, repeated: false, rawFlags: Self.command, held: [8]),
++                .key(code: 34, down: false, repeated: false, rawFlags: 0, held: []),
++            ])
++        }
++        // Unicode and nothing presses: the release posts nothing for them.
++        do {
++            let (sink, box, injector) = make()
++            box.table = try Self.table("com.apple.keylayout.French")
++            key(injector, down: true, x: 22, a: Self.shift, b: 94)     // "^": no key on French
++            box.table = try Self.table("com.apple.keylayout.US")
++            key(injector, down: true, x: 13, a: Self.command, b: -0x00E9)  // ⌘ + "é": no key on US
++            sink.events.removeAll()
++            #expect(injector.releaseHeldInput().keys == 2)
++            #expect(injector.resolvedPresses.isEmpty)
++            #expect(sink.events.isEmpty)
++        }
++    }
++
++    /// Acceptance 3: a Unicode press types its text on down and repeat; the up
++    /// posts no positional up. A `.nothing` press posts nothing at all.
++    @Test func unicodeAndNothingPresses() throws {
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.French")
++        key(injector, down: true, x: 22, a: Self.shift, b: 94)
++        key(injector, down: true, x: 22, a: Self.shift, b: 94)
++        key(injector, down: false, x: 22, a: 0, b: 94)
++        #expect(sink.events == [.unicode([94]), .unicode([94])])
++        #expect(injector.resolvedPresses.isEmpty && !injector.hasHeldInput)
++
++        sink.events.removeAll()
++        box.table = try Self.table("com.apple.keylayout.US")
++        key(injector, down: true, x: 13, a: Self.command, b: -0x00E9)
++        key(injector, down: true, x: 13, a: Self.command, b: -0x00E9)
++        key(injector, down: false, x: 13, a: 0, b: -0x00E9)
++        #expect(sink.events.isEmpty)
++        #expect(injector.resolvedPresses.isEmpty && !injector.hasHeldInput)
++    }
++
++    /// Acceptance 5: a chord with a modifier key already down from this viewer
++    /// posts the resolved key with the same flags and held keys today's path
++    /// would give its own key, so `KeyModifiers.posted` merges them the same.
++    @Test func chordMergesHeldModifiersAsToday() throws {
++        // Today's path, `b` = 0: ⌘ down, then C (8) with ⌘.
++        let (todaySink, _, today) = make()
++        key(today, down: true, x: 55, a: Self.command, b: 0)
++        key(today, down: true, x: 8, a: Self.command, b: 0)
++        // Patched path: same, with base "c" on Dvorak and on Dvorak – QWERTY ⌘.
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.Dvorak")
++        key(injector, down: true, x: 55, a: Self.command, b: 0)
++        key(injector, down: true, x: 8, a: Self.command, b: -99)
++        key(injector, down: false, x: 8, a: Self.command, b: -99)
++        box.table = try Self.table("com.apple.keylayout.DVORAK-QWERTYCMD")
++        key(injector, down: true, x: 8, a: Self.command | Self.shift, b: -99)
++
++        guard case let .key(_, _, _, todayFlags, todayHeld) = todaySink.events[1] else { Issue.record("no key"); return }
++        #expect(todayFlags == Self.command && todayHeld == [55, 8])
++        #expect(sink.events == [
++            .key(code: 55, down: true, repeated: false, rawFlags: Self.command, held: [55]),
++            .key(code: 34, down: true, repeated: false, rawFlags: todayFlags, held: todayHeld),
++            .key(code: 34, down: false, repeated: false, rawFlags: Self.command, held: [55]),
++            .key(code: 8, down: true, repeated: false, rawFlags: Self.command | Self.shift, held: [55, 8]),
++        ])
++        // The merge itself (what CGEventInputSink posts): ⌘ plus the left ⌘ device bit.
++        #expect(KeyModifiers.posted(todayFlags, heldKeyCodes: todayHeld) == Self.command | 0x0008)
++    }
++
++    /// Acceptance 6: INPUT with `b` ≠ 0 crosses the XPC bridge (the network
++    /// service → the Host app) unchanged, and the injector acts on that `b`.
++    @Test func characterCrossesTheXPCBridge() throws {
++        let sent: [ControlMessage] = [
++            .input(kind: 5, x: 8, y: 0, a: 0, b: 99),
++            .input(kind: 5, x: 8, y: 0, a: Int32(bitPattern: Self.command), b: -99),
++            .input(kind: 6, x: 8, y: 0, a: 0, b: Int32.max),
++            .input(kind: 6, x: 8, y: 0, a: 0, b: Int32.min),
++        ]
++        var received: [ControlMessage] = []
++        for message in sent {
++            let dict = try #require(HostXPCWire.makeInboundControlMessage(sessionID: 3, message: message))
++            received.append(try #require(HostXPCWire.decodeInboundControl(from: dict)))
++        }
++        #expect(received == sent)
++
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.Dvorak")
++        guard case let .input(kind, x, _, a, b) = received[0] else { Issue.record("not input"); return }
++        #expect(b == 99)
++        injector.inject(kind: Int(kind), canvasX: Int(x), canvasY: 0, a: Int(a), b: Int(b), scope: scope, mappingScale: 1)
++        #expect(sink.events == [.key(code: 34, down: true, repeated: false, rawFlags: 0, held: [8])])
++    }
++
++    /// Acceptance 7: the audit line is made from the incoming key and flags,
++    /// before the injector resolves anything (HostShareServer.injectInput), so
++    /// typing whose resolved key needs Option or Shift is still only counted,
++    /// and a chord is still recorded.
++    @Test func auditCountsTypingAndRecordsChords() throws {
++        let (sink, box, injector) = make()
++        box.table = try Self.table("com.apple.keylayout.US")
++        // "©" as completed text: the layout's key is G (5) with Option.
++        #expect(HostInputInjector.auditKey(code: 8, flags: 0) == "(typing: key not recorded)")
++        key(injector, down: true, x: 8, a: 0, b: 0xA9)
++        #expect(sink.events.last == .key(code: 5, down: true, repeated: false, rawFlags: Self.option, held: [8]))
++        // French "1": key 18 with Shift, from an incoming plain US 1 (18).
++        box.table = try Self.table("com.apple.keylayout.French")
++        #expect(HostInputInjector.auditKey(code: 18, flags: 0) == "(typing: key not recorded)")
++        key(injector, down: true, x: 18, a: 0, b: 49)
++        #expect(sink.events.last == .key(code: 18, down: true, repeated: false, rawFlags: Self.shift, held: [8, 18]))
++        // A chord (⌘C, ⌃C, ⌥C) is still recorded by its incoming key.
++        #expect(HostInputInjector.auditKey(code: 8, flags: Int(Self.command)) == "key 8 flags 100000")
++        #expect(HostInputInjector.auditKey(code: 8, flags: 1 << 18) == "key 8 flags 40000")
++        #expect(HostInputInjector.auditKey(code: 8, flags: Int(Self.option)) == "key 8 flags 80000")
++    }
++
++    /// No table yet (before the first layout read) or a `.positional` answer:
++    /// today's path, posting the incoming key.
++    @Test func noTableOrPositionalTakesTodaysPath() throws {
++        let (sink, box, injector) = make()
++        key(injector, down: true, x: 8, b: 99)
++        key(injector, down: false, x: 8, b: 99)
++        box.table = try Self.table("com.apple.keylayout.Dvorak")
++        key(injector, down: true, x: 8, a: Self.command, b: 99)   // text with ⌘: outside the contract
++        key(injector, down: false, x: 8, a: Self.command, b: 99)
++        #expect(injector.resolvedPresses.isEmpty)
++        #expect(sink.events == [
++            .key(code: 8, down: true, repeated: false, rawFlags: 0, held: [8]),
++            .key(code: 8, down: false, repeated: false, rawFlags: 0, held: []),
++            .key(code: 8, down: true, repeated: false, rawFlags: Self.command, held: [8]),
++            .key(code: 8, down: false, repeated: false, rawFlags: Self.command, held: []),
++        ])
++    }
++}
++#endif

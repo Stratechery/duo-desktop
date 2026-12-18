@@ -1,0 +1,467 @@
+diff --git a/Sources/GlassActShare/LayoutKeyResolver.swift b/Sources/GlassActShare/LayoutKeyResolver.swift
+new file mode 100644
+index 0000000..71fa596
+--- /dev/null
++++ b/Sources/GlassActShare/LayoutKeyResolver.swift
+@@ -0,0 +1,199 @@
++// Duo Desktop build (any keyboard layout): find the key that types a character
++// on a Mac keyboard layout.
++//
++// The viewer sends a US key position in INPUT's `x` and may also say which
++// character it means in `b` (signed 32-bit):
++//   - `b` = 0: positional. The caller posts today's key and flags.
++//   - `b` > 0: completed text, the final character (a capital, `!`, `&`). With
++//     Command or Control in the flags it is outside the contract: positional.
++//     Otherwise the key is searched in the layout's ordinary table over the
++//     states none, Shift, Option, Shift-Option, and posted with exactly that
++//     state's Shift/Option flags; the Shift/Option the viewer sent is ignored.
++//     No key: Unicode text.
++//   - `b` < 0: the base key of a chord; `-b` is the character the key types
++//     with no modifiers. With Command in the flags, the layout's Command table
++//     at Command state; otherwise the ordinary table at no-modifier state
++//     (Control never selects the Command table). The flags are kept as sent.
++//     No key: nothing is posted.
++// Only the magnitude of `b` is the character; a magnitude that is not a
++// Unicode scalar (a surrogate, above U+10FFFF) is treated as `b` = 0.
++//
++// Dead keys: a key and state is a candidate only if `UCKeyTranslate`, from a
++// neutral dead-key state and with dead keys on, gives exactly the character
++// and leaves no dead key pending. Characters reached only through a dead key
++// sequence are therefore not found (completed text falls back to Unicode).
++//
++// Pure and quiet: nothing here logs or prints.
++
++#if os(macOS)
++import Carbon.HIToolbox
++public import Foundation
++
++/// What the Host does with one key event that may carry a character.
++public enum LayoutKeyResolution: Equatable, Sendable {
++    /// Post the event's own key code and flags, as today.
++    case positional
++    /// Post this key code with these flags (CGEventFlags bits, as INPUT's `a`).
++    case key(code: UInt16, flags: UInt32)
++    /// The layout has no key for this completed text: type it as text.
++    case unicodeText(String)
++    /// A chord's base character with no key on this layout: post nothing.
++    case nothing
++}
++
++/// One layout's tables, built from its `uchr` data.
++public struct LayoutKeyTable: Sendable {
++    public let sourceID: String
++    public let layoutData: Data
++
++    /// Ordinary table: character → (key, state index), first found in the order
++    /// none, Shift, Option, Shift-Option, then by ascending key code.
++    let ordinary: [String: (code: UInt16, state: Int)]
++    /// Ordinary table at no-modifier state: character → key.
++    let plain: [String: UInt16]
++    /// Command table at Command state: character → key.
++    let command: [String: UInt16]
++
++    /// The keys searched: the main typing block (letters, digits, punctuation,
++    /// Return, Tab, Space, and the ISO key next to the left Shift), then the two
++    /// JIS printable keys, 93 (`kVK_JIS_Yen`) and 94 (`kVK_JIS_Underscore`). The
++    /// keypad and function keys are left out so that a digit or sign goes to its
++    /// main key, not a keypad copy of it.
++    static let candidateKeys: [UInt16] = Array(0...50) + [93, 94]
++
++    // `UCKeyTranslate` modifier states: Carbon modifier bits shifted right by 8.
++    static let ucShift: UInt32 = UInt32(shiftKey >> 8) & 0xFF
++    static let ucOption: UInt32 = UInt32(optionKey >> 8) & 0xFF
++    static let ucCommand: UInt32 = UInt32(cmdKey >> 8) & 0xFF
++
++    /// The ordinary states searched for completed text, in order of preference,
++    /// with the event flags each one posts.
++    static let textStates: [(uc: UInt32, flags: UInt32)] = [
++        (0, 0),
++        (ucShift, eventShift),
++        (ucOption, eventOption),
++        (ucShift | ucOption, eventShift | eventOption),
++    ]
++
++    // CGEventFlags bits, as INPUT's `a` carries them (see KeyModifiers).
++    static let eventShift: UInt32 = 1 << 17
++    static let eventControl: UInt32 = 1 << 18
++    static let eventOption: UInt32 = 1 << 19
++    static let eventCommand: UInt32 = 1 << 20
++
++    /// Builds the tables, or nil if the data is not a usable `uchr` layout.
++    public init?(sourceID: String, layoutData: Data, keyboardType: UInt32 = LayoutKeyTable.defaultKeyboardType) {
++        guard !layoutData.isEmpty else { return nil }
++        var ordinary: [String: (code: UInt16, state: Int)] = [:]
++        var plain: [String: UInt16] = [:]
++        var command: [String: UInt16] = [:]
++        var anyOutput = false
++        for (index, state) in Self.textStates.enumerated() {
++            for code in Self.candidateKeys {
++                guard let text = Self.translate(layoutData, key: code, ucState: state.uc, keyboardType: keyboardType) else { continue }
++                anyOutput = true
++                if ordinary[text] == nil { ordinary[text] = (code, index) }
++                if index == 0, plain[text] == nil { plain[text] = code }
++            }
++        }
++        for code in Self.candidateKeys {
++            guard let text = Self.translate(layoutData, key: code, ucState: Self.ucCommand, keyboardType: keyboardType) else { continue }
++            if command[text] == nil { command[text] = code }
++        }
++        guard anyOutput else { return nil }
++        self.sourceID = sourceID
++        self.layoutData = layoutData
++        self.ordinary = ordinary
++        self.plain = plain
++        self.command = command
++    }
++
++    /// The hardware keyboard type `UCKeyTranslate` is asked about.
++    public static var defaultKeyboardType: UInt32 { UInt32(LMGetKbdType()) }
++
++    /// What one key event should post, by the contract at the top of this file.
++    public func resolve(b: Int32, flags a: UInt32) -> LayoutKeyResolution {
++        guard b != 0, let scalar = Unicode.Scalar(b.magnitude) else { return .positional }
++        let text = String(Character(scalar))
++        if b > 0 {
++            if a & (Self.eventCommand | Self.eventControl) != 0 { return .positional }
++            guard let found = ordinary[text] else { return .unicodeText(text) }
++            return .key(code: found.code, flags: Self.textStates[found.state].flags)
++        }
++        let table = a & Self.eventCommand != 0 ? command : plain
++        guard let code = table[text] else { return .nothing }
++        return .key(code: code, flags: a)
++    }
++
++    /// `UCKeyTranslate` of one key down at one modifier state, from a neutral
++    /// dead-key state with dead keys on. Nil when the key types nothing, leaves a
++    /// dead key pending, or the call fails.
++    static func translate(_ layoutData: Data, key: UInt16, ucState: UInt32, keyboardType: UInt32) -> String? {
++        layoutData.withUnsafeBytes { raw -> String? in
++            guard let base = raw.baseAddress else { return nil }
++            let layout = base.assumingMemoryBound(to: UCKeyboardLayout.self)
++            var deadKeyState: UInt32 = 0
++            var length = 0
++            var chars = [UniChar](repeating: 0, count: 8)
++            let status = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDown), ucState, keyboardType,
++                                        0, &deadKeyState, chars.count, &length, &chars)
++            guard status == noErr, deadKeyState == 0, length > 0 else { return nil }
++            return String(utf16CodeUnits: chars, count: length)
++        }
++    }
++
++    /// A keyboard layout's `uchr` data by input source ID, whether or not the
++    /// source is enabled. Selects nothing and changes nothing. Call on the main
++    /// thread: Text Input Sources calls from several threads at once crashed.
++    public static func layoutData(forInputSourceID id: String) -> Data? {
++        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
++        guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else { return nil }
++        for source in list {
++            guard let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { continue }
++            let sourceID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
++            guard sourceID == id, let dataPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { continue }
++            return Unmanaged<CFData>.fromOpaque(dataPtr).takeUnretainedValue() as Data
++        }
++        return nil
++    }
++
++    /// The current keyboard layout's ID and `uchr` data. Main thread, as above.
++    public static func currentLayout() -> (id: String, data: Data)? {
++        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
++              let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID),
++              let dataPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
++        let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
++        return (id, Unmanaged<CFData>.fromOpaque(dataPtr).takeUnretainedValue() as Data)
++    }
++}
++
++/// The tables for the layout in use, built once per layout (input source ID and
++/// data) and rebuilt when a different one is asked for.
++public final class LayoutKeyResolverCache: @unchecked Sendable {
++    private let lock = NSLock()
++    private var cached: LayoutKeyTable?
++    private let keyboardType: UInt32
++
++    public init(keyboardType: UInt32 = LayoutKeyTable.defaultKeyboardType) {
++        self.keyboardType = keyboardType
++    }
++
++    /// The table for this layout: the cached one when the ID and data match,
++    /// otherwise a new one (which replaces it). Nil if the data is unusable.
++    public func table(sourceID: String, layoutData: Data) -> LayoutKeyTable? {
++        lock.lock(); defer { lock.unlock() }
++        if let cached, cached.sourceID == sourceID, cached.layoutData == layoutData { return cached }
++        cached = LayoutKeyTable(sourceID: sourceID, layoutData: layoutData, keyboardType: keyboardType)
++        return cached
++    }
++
++    /// Builds the table for a new source unconditionally (after an input source
++    /// change), replacing the cached one.
++    @discardableResult
++    public func rebuild(sourceID: String, layoutData: Data) -> LayoutKeyTable? {
++        lock.lock(); defer { lock.unlock() }
++        cached = LayoutKeyTable(sourceID: sourceID, layoutData: layoutData, keyboardType: keyboardType)
++        return cached
++    }
++}
++#endif
+diff --git a/Tests/ShareTests/LayoutKeyResolverTests.swift b/Tests/ShareTests/LayoutKeyResolverTests.swift
+new file mode 100644
+index 0000000..c63a13e
+--- /dev/null
++++ b/Tests/ShareTests/LayoutKeyResolverTests.swift
+@@ -0,0 +1,256 @@
++#if os(macOS)
++import Carbon.HIToolbox
++import Foundation
++import Testing
++@testable import GlassActShare
++
++/// Duo Desktop build (any keyboard layout): the resolver against Apple's own
++/// layouts, loaded by input source ID (nothing is selected or enabled).
++///
++/// The expected rows are written here by hand from Apple's layouts, never
++/// produced by the resolver. Each row is also checked on its own with direct
++/// `UCKeyTranslate` calls from a neutral dead-key state: a text row by
++/// translating its expected key at its output Shift/Option state to the
++/// character; a chord row by translating its expected key at its lookup state
++/// (Command alone when the flags hold Command, else no modifiers) to the base
++/// character, with the posted flags equal to the event's.
++@Suite(.serialized) @MainActor struct LayoutKeyResolverTests {
++    static let us = "com.apple.keylayout.US"
++    static let dvorak = "com.apple.keylayout.Dvorak"
++    static let dvorakCmd = "com.apple.keylayout.DVORAK-QWERTYCMD"
++    static let colemak = "com.apple.keylayout.Colemak"
++    static let french = "com.apple.keylayout.French"
++    static let allIDs = [us, dvorak, dvorakCmd, colemak, french]
++
++    static let shift: UInt32 = 1 << 17
++    static let control: UInt32 = 1 << 18
++    static let option: UInt32 = 1 << 19
++    static let command: UInt32 = 1 << 20
++
++    enum Expect {
++        /// Completed text → this key with exactly these flags.
++        case text(code: UInt16, flags: UInt32)
++        /// Chord base → this key with the event's flags.
++        case chord(code: UInt16)
++        case unicode
++        case positional
++        case nothing
++    }
++
++    struct Row: CustomStringConvertible {
++        let layout: String
++        let b: Int32
++        let a: UInt32
++        let expect: Expect
++        var description: String { "\(layout) b=\(b) a=\(String(a, radix: 16))" }
++    }
++
++    static func text(_ layout: String, _ c: Character, a: UInt32 = 0, _ code: UInt16, _ flags: UInt32 = 0) -> Row {
++        Row(layout: layout, b: Int32(c.unicodeScalars.first!.value), a: a, expect: .text(code: code, flags: flags))
++    }
++    static func chord(_ layout: String, _ c: Character, a: UInt32, _ code: UInt16) -> Row {
++        Row(layout: layout, b: -Int32(c.unicodeScalars.first!.value), a: a, expect: .chord(code: code))
++    }
++
++    /// The hand table.
++    static let rows: [Row] = [
++        // 2. "hello" on Dvorak: the QWERTY J, D, P, P, S positions, no flags.
++        text(dvorak, "h", 38), text(dvorak, "e", 2), text(dvorak, "l", 35), text(dvorak, "l", 35), text(dvorak, "o", 1),
++        // 3. ⌘ + base "c".
++        chord(dvorak, "c", a: command, 34), chord(dvorakCmd, "c", a: command, 8), chord(us, "c", a: command, 8),
++        // 4. ⌃ + base "c" on Dvorak – QWERTY ⌘: the Dvorak C key, not 8.
++        chord(dvorakCmd, "c", a: control, 34),
++        // 5. ⌘⇧ + base "z": Shift kept.
++        chord(dvorak, "z", a: command | shift, 44), chord(dvorakCmd, "z", a: command | shift, 6),
++        chord(us, "z", a: command | shift, 6),
++        // 6. Completed text adds and removes Shift; a capital and a punctuation mark per layout.
++        text(french, "1", 18, shift), text(french, "&", a: shift, 18, 0),
++        text(us, "A", 0, shift), text(us, "!", a: shift, 18, shift), text(us, ";", a: shift, 41, 0),
++        text(dvorak, "H", 38, shift), text(dvorak, "?", a: shift, 33, shift), text(dvorak, "-", 39),
++        text(dvorakCmd, "H", 38, shift), text(dvorakCmd, ",", 13),
++        text(colemak, "E", 40, shift), text(colemak, ";", 35),
++        text(french, "A", 12, shift), text(french, "M", 41, shift),
++        // 7. Option state from the layout data: © is Option-G on US.
++        text(us, "©", 5, option),
++        // 8. Dead-key-only characters → Unicode text.
++        Row(layout: french, b: Int32(("â" as Unicode.Scalar).value), a: 0, expect: .unicode),
++        Row(layout: us, b: Int32(("é" as Unicode.Scalar).value), a: 0, expect: .unicode),
++        // 9. Nothing and positional.
++        Row(layout: us, b: -Int32(("é" as Unicode.Scalar).value), a: command, expect: .nothing),
++        Row(layout: us, b: 0, a: 0, expect: .positional),
++        Row(layout: us, b: 0xD800, a: 0, expect: .positional),
++        Row(layout: us, b: -0xD800, a: command, expect: .positional),
++        Row(layout: us, b: 0x110000, a: 0, expect: .positional),
++        Row(layout: us, b: Int32.min, a: command, expect: .positional),
++        Row(layout: us, b: Int32(("c" as Unicode.Scalar).value), a: command, expect: .positional),
++        Row(layout: us, b: Int32(("c" as Unicode.Scalar).value), a: control, expect: .positional),
++    ]
++
++    // MARK: Independent UCKeyTranslate (not the resolver's code path)
++
++    static func data(_ id: String) throws -> Data {
++        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
++        let list = try #require(TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
++                                "no input source \(id)")
++        let source = try #require(list.first, "no input source \(id)")
++        let ptr = try #require(TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData), "no uchr data for \(id)")
++        let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue() as Data
++        try #require(!data.isEmpty, "empty uchr data for \(id)")
++        return data
++    }
++
++    /// One key down from `deadKeyState`, dead keys on: (text, dead-key state after).
++    static func ucTranslate(_ data: Data, key: UInt16, carbonModifiers: Int, deadKeyState start: UInt32 = 0,
++                            keyboardType: UInt32 = UInt32(LMGetKbdType())) -> (String, UInt32) {
++        data.withUnsafeBytes { raw in
++            var dead = start
++            var length = 0
++            var chars = [UniChar](repeating: 0, count: 8)
++            let status = UCKeyTranslate(raw.baseAddress!.assumingMemoryBound(to: UCKeyboardLayout.self), key,
++                                        UInt16(kUCKeyActionDown), UInt32((carbonModifiers >> 8) & 0xFF),
++                                        keyboardType, 0, &dead, chars.count, &length, &chars)
++            return status == noErr ? (String(utf16CodeUnits: chars, count: length), dead) : ("", UInt32.max)
++        }
++    }
++
++    static func carbon(_ flags: UInt32) -> Int {
++        (flags & shift != 0 ? shiftKey : 0) | (flags & option != 0 ? optionKey : 0) | (flags & command != 0 ? cmdKey : 0)
++    }
++
++    /// No key, at any of the given states, types `text` directly.
++    static func noDirectKey(_ data: Data, _ text: String, states: [Int],
++                            keyboardType: UInt32 = UInt32(LMGetKbdType())) -> Bool {
++        for key in UInt16(0)...127 {
++            for state in states {
++                let (out, dead) = ucTranslate(data, key: key, carbonModifiers: state, keyboardType: keyboardType)
++                if out == text && dead == 0 { return false }
++            }
++        }
++        return true
++    }
++
++    // MARK: Tests
++
++    /// 1. Every layout loads by ID with `uchr` data; a missing one fails.
++    @Test func layoutsLoadByID() throws {
++        for id in Self.allIDs {
++            let data = try Self.data(id)
++            let viaResolver = try #require(LayoutKeyTable.layoutData(forInputSourceID: id), "resolver could not load \(id)")
++            #expect(viaResolver == data)
++            #expect(LayoutKeyTable(sourceID: id, layoutData: data) != nil)
++        }
++        #expect(LayoutKeyTable.layoutData(forInputSourceID: "com.apple.keylayout.NoSuchLayout") == nil)
++    }
++
++    /// The hand table, row by row: independent check first, then the resolver.
++    @Test func handTable() throws {
++        var tables: [String: LayoutKeyTable] = [:]
++        for id in Self.allIDs {
++            let data = try Self.data(id)
++            let built: LayoutKeyTable = try #require(LayoutKeyTable(sourceID: id, layoutData: data), "no table for \(id)")
++            tables[id] = built
++        }
++        for row in Self.rows {
++            let data = try Self.data(row.layout)
++            let table = try #require(tables[row.layout])
++            let got = table.resolve(b: row.b, flags: row.a)
++            switch row.expect {
++            case let .text(code, flags):
++                let want = String(Character(Unicode.Scalar(UInt32(row.b))!))
++                let (out, dead) = Self.ucTranslate(data, key: code, carbonModifiers: Self.carbon(flags))
++                #expect(out == want && dead == 0, "independent: \(row) key \(code) types \(out.debugDescription)")
++                #expect(got == .key(code: code, flags: flags), "\(row): \(got)")
++            case let .chord(code):
++                let want = String(Character(Unicode.Scalar(UInt32(-row.b))!))
++                let lookup = row.a & Self.command != 0 ? cmdKey : 0
++                let (out, dead) = Self.ucTranslate(data, key: code, carbonModifiers: lookup)
++                #expect(out == want && dead == 0, "independent: \(row) key \(code) types \(out.debugDescription)")
++                #expect(got == .key(code: code, flags: row.a), "\(row): \(got)")
++                if case let .key(_, posted) = got { #expect(posted == row.a, "\(row): flags changed") }
++            case .unicode:
++                let want = String(Character(Unicode.Scalar(UInt32(row.b))!))
++                #expect(got == .unicodeText(want), "\(row): \(got)")
++            case .positional:
++                #expect(got == .positional, "\(row): \(got)")
++            case .nothing:
++                #expect(got == .nothing, "\(row): \(got)")
++            }
++        }
++    }
++
++    /// 8. The dead-key rows really are dead-key-only on their layouts: no key at
++    /// none/Shift/Option/Shift-Option types them directly, and the dead key
++    /// sequence does (French: the circumflex key next to P, then A; US: Option-E,
++    /// then E). The resolver does not return the dead key.
++    @Test func deadKeyCharactersAreDeadKeyOnly() throws {
++        let states = [0, shiftKey, optionKey, shiftKey | optionKey]
++        let french = try Self.data(Self.french)
++        #expect(Self.noDirectKey(french, "â", states: states))
++        let (first, pending) = Self.ucTranslate(french, key: 33, carbonModifiers: 0)
++        #expect(first.isEmpty && pending != 0, "French key 33 is a dead key")
++        let (composed, _) = Self.ucTranslate(french, key: 12, carbonModifiers: 0, deadKeyState: pending)
++        #expect(composed == "â")
++
++        let us = try Self.data(Self.us)
++        #expect(Self.noDirectKey(us, "é", states: states))
++        let (usFirst, usPending) = Self.ucTranslate(us, key: 14, carbonModifiers: optionKey)
++        #expect(usFirst.isEmpty && usPending != 0, "US Option-E is a dead key")
++        let (usComposed, _) = Self.ucTranslate(us, key: 14, carbonModifiers: 0, deadKeyState: usPending)
++        #expect(usComposed == "é")
++        // ⌘ + base "é" on US: no Command-state key types it.
++        #expect(Self.noDirectKey(us, "é", states: [cmdKey]))
++    }
++
++    /// JIS keyboard type (42): the two JIS printable keys, 93 (`kVK_JIS_Yen`)
++    /// and 94 (`kVK_JIS_Underscore`), are used for the characters they type on
++    /// US and Colemak, not sent as Unicode text. Rows written by hand from
++    /// the review; the table and the independent check both use type 42.
++    @Test func jisPrintableKeys() throws {
++        let jis: UInt32 = 42
++        let rows: [(c: Character, code: UInt16, flags: UInt32)] = [
++            ("\\", 93, Self.option),
++            ("_", 94, 0),
++            ("|", 93, Self.shift),
++        ]
++        for id in [Self.us, Self.colemak] {
++            let data = try Self.data(id)
++            let table = try #require(LayoutKeyTable(sourceID: id, layoutData: data, keyboardType: jis), "no JIS table for \(id)")
++            for row in rows {
++                let b = Int32(row.c.unicodeScalars.first!.value)
++                let (out, dead) = Self.ucTranslate(data, key: row.code, carbonModifiers: Self.carbon(row.flags), keyboardType: jis)
++                #expect(out == String(row.c) && dead == 0, "independent: \(id) key \(row.code) types \(out.debugDescription)")
++                let got = table.resolve(b: b, flags: 0)
++                #expect(got == .key(code: row.code, flags: row.flags), "\(id) b=\(b): \(got)")
++            }
++        }
++    }
++
++    /// A supported character with no usable key: French "^" (b = 94) at the
++    /// ANSI keyboard type (40) is only a dead key there, so it goes as Unicode
++    /// text. No key 0–127 types it directly at none/Shift/Option/Shift-Option.
++    @Test func supportedCharacterWithNoKey() throws {
++        let ansi: UInt32 = 40
++        let data = try Self.data(Self.french)
++        let states = [0, shiftKey, optionKey, shiftKey | optionKey]
++        #expect(Self.noDirectKey(data, "^", states: states, keyboardType: ansi))
++        let table = try #require(LayoutKeyTable(sourceID: Self.french, layoutData: data, keyboardType: ansi))
++        #expect(table.resolve(b: 94, flags: 0) == .unicodeText("^"))
++    }
++
++    /// Tables are cached per layout (ID and data) and rebuilt for a new one.
++    @Test func cacheByLayout() throws {
++        let cache = LayoutKeyResolverCache()
++        let dvorak = try Self.data(Self.dvorak)
++        let us = try Self.data(Self.us)
++        let first = try #require(cache.table(sourceID: Self.dvorak, layoutData: dvorak))
++        #expect(first.resolve(b: Int32(("h" as Unicode.Scalar).value), flags: 0) == .key(code: 38, flags: 0))
++        let again = try #require(cache.table(sourceID: Self.dvorak, layoutData: dvorak))
++        #expect(again.sourceID == Self.dvorak)
++        let other = try #require(cache.table(sourceID: Self.us, layoutData: us))
++        #expect(other.resolve(b: Int32(("h" as Unicode.Scalar).value), flags: 0) == .key(code: 4, flags: 0))
++        let rebuilt = try #require(cache.rebuild(sourceID: Self.dvorak, layoutData: dvorak))
++        #expect(rebuilt.resolve(b: Int32(("h" as Unicode.Scalar).value), flags: 0) == .key(code: 38, flags: 0))
++        #expect(cache.table(sourceID: "bad", layoutData: Data()) == nil)
++    }
++}
++#endif

@@ -197,6 +197,9 @@ struct ComputerSettingsScreen: View {
                     else if let w = removingWay { removingWay = nil; save(); store.removeWay(w, from: id); reload() }
                 }
             }
+            if SimulatorSwitches.settingsAtTerminalKey {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { proxy.scrollTo("settings.terminalKey", anchor: .center) }
+            }
             // `--settings-at-end` (simulator only, README pictures): scrolls down to the end, as a finger would.
             guard SimulatorSwitches.settingsAtEnd else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { proxy.scrollTo("settings.end", anchor: .bottom) }

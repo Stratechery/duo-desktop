@@ -33,7 +33,7 @@ enum MacTyping {
             text(c)
             return true
         }
-        engine.keyDown(key)
+        engine.keyDown(key, text: c)
         engine.keyUp(key)
         return true
     }
@@ -106,6 +106,35 @@ final class MacTypingView: UIView, UIKeyInput {
         guard let engine else { return }
         engine.keyDown(MacKeyboardLayout.delete)
         engine.keyUp(MacKeyboardLayout.delete)
+    }
+
+    /// Hardware keyboard chords and named keys in a Glass Act session (`HardwareKeys`); every other press, and every
+    /// press outside a Glass Act session, goes on to UIKit unchanged.
+    let hardware = HardwareKeys()
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = presses.filter { press in
+            guard let key = press.key else { return true }
+            return !hardware.began(usage: key.keyCode.rawValue, modifiers: key.modifierFlags,
+                                   charactersIgnoringModifiers: key.charactersIgnoringModifiers, engine: engine)
+        }
+        if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = presses.filter { press in
+            guard let key = press.key else { return true }
+            return !hardware.ended(usage: key.keyCode.rawValue)
+        }
+        if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = presses.filter { press in
+            guard let key = press.key else { return true }
+            return !hardware.cancelled(usage: key.keyCode.rawValue)
+        }
+        if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
     }
 
     /// The Mac keys the system keyboard lacks, in a row above it.

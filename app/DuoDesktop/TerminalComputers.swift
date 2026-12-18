@@ -317,7 +317,7 @@ final class ServerLineSeen: @unchecked Sendable {
         guard AppAccess.isOpen else { return Outcome(ok: false, text: TerminalComputerCheck.lockedText) }
         guard let host = e.terminalAddress else { return Outcome(ok: false, text: "No address.") }
         let line: String
-        do { line = try TerminalKeys.phoneKey().authorizedKeysLine(comment: "duo-desktop") } catch {
+        do { line = try TerminalKeys.phoneKey().authorizedKeysLine(comment: TerminalKeys.comment) } catch {
             return Outcome(ok: false, text: "This iPhone has no key: \(error)")
         }
         let attempt = SSHConnectAttempt()
@@ -459,7 +459,7 @@ struct TerminalComputerSection: View {
             // Opening a PC's settings corrects a Tailscale or tmux choice saved before it was known to be a PC.
             .onAppear { store.update(id) { $0.correctForPC() } }
             if e.signIn == .phoneKey, let k = try? TerminalKeys.phoneKey() {
-                PhoneKeySection(line: k.authorizedKeysLine(comment: "duo-desktop"))
+                PhoneKeySection(line: k.authorizedKeysLine(comment: TerminalKeys.comment))
             }
             Section {
                 let stored = TerminalKeys.hostKeys.hostKey(for: sshHostKeyID(mac: id, port: Int(e.sshPortValue))) != nil && !keyForgotten

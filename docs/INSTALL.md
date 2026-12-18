@@ -98,13 +98,13 @@ host/prepare-host.sh
 ```
 
 This downloads Glass Act into `vendor/glassact-host`, moves it to the pinned commit
-(`4f52de7ce910c96ab259b0ebeaf48c75a2f1c7f6`, release v26.11.4, in `app/GLASSACT_COMMIT`) and applies the ten patches listed in
-`patches/HOST_PATCHES`, in order.
+(`b5e3fc8b23f5711676216aedf4d84a790385c83c`, release v26.12.7, in `patches/HOST_GLASSACT_COMMIT`; since build 101 the
+Host has its own pin, newer than the iPhone app's) and applies the six patches listed in `patches/HOST_PATCHES`, in order.
 
-You should see one `applied …patch` line for each of the ten, then:
+You should see one `applied …patch` line for each of the six, then:
 
 ```
-ready: …/vendor/glassact-host (Glass Act 4f52de7ce910c96ab259b0ebeaf48c75a2f1c7f6 + 10 patches)
+ready: …/vendor/glassact-host (Glass Act b5e3fc8b23f5711676216aedf4d84a790385c83c + 6 patches)
 ```
 
 If it stops:
@@ -348,11 +348,11 @@ From the repository's top folder:
 app/scripts/fetch-glassact.sh
 ```
 
-This downloads Glass Act into `vendor/glassact` and applies the first nine patches (`app/GLASSACT_PATCHES`). You
+This downloads Glass Act into `vendor/glassact` and applies the ten patches in `app/GLASSACT_PATCHES`. You
 should see:
 
 ```
-glassact pinned at 4f52de7ce910c96ab259b0ebeaf48c75a2f1c7f6 + 9 patches, exact outside Apps/
+glassact pinned at 4f52de7ce910c96ab259b0ebeaf48c75a2f1c7f6 + 10 patches, exact outside Apps/
 ```
 
 The app's build runs the same check each time and refuses a Glass Act copy with any other change. Keep

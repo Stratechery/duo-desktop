@@ -1,0 +1,405 @@
+diff --git a/Apps/GlassActApps.xcodeproj/project.pbxproj b/Apps/GlassActApps.xcodeproj/project.pbxproj
+index d9939e5..0e5d151 100644
+--- a/Apps/GlassActApps.xcodeproj/project.pbxproj
++++ b/Apps/GlassActApps.xcodeproj/project.pbxproj
+@@ -142,6 +142,7 @@
+ 				AA0000000000000000000013 /* Frameworks */,
+ 				AA0000000000000000000030 /* Resources */,
+ 				AA000000000000000000006D /* Embed XPC Services */,
++				AA00000000000000000000D1 /* Duo Host name */,
+ 			);
+ 			buildRules = (
+ 			);
+@@ -329,6 +330,24 @@
+ 			shellScript = "# The Rust QUIC transport (rust/quic via rust/native), which GlassActHostNetwork links (scripts/build-rust).\nexec \"$SRCROOT/../scripts/build-rust\" --xcode\n";
+ 			showEnvVarsInLog = 0;
+ 		};
++		AA00000000000000000000D1 /* Duo Host name */ = {
++			isa = PBXShellScriptBuildPhase;
++			alwaysOutOfDate = 1;
++			buildActionMask = 2147483647;
++			files = (
++			);
++			inputPaths = (
++				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
++			);
++			name = "Duo Host name";
++			outputPaths = (
++				"$(DERIVED_FILE_DIR)/duo-host-name.stamp",
++			);
++			runOnlyForDeploymentPostprocessing = 0;
++			shellPath = /bin/sh;
++			shellScript = "# Duo Desktop: the name macOS's own lists show (Privacy & Security, Login Items) is CFBundleName, which the\n# generated Info.plist sets to PRODUCT_NAME. Set it to DUO_HOST_NAME (Signing.xcconfig); the file name stays\n# PRODUCT_NAME. Runs before signing; the designated requirement does not include it.\nset -e\nplist=\"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\n/usr/libexec/PlistBuddy -c \"Set :CFBundleName $DUO_HOST_NAME\" \"$plist\"\ntouch \"$DERIVED_FILE_DIR/duo-host-name.stamp\"\n";
++			showEnvVarsInLog = 0;
++		};
+ /* End PBXShellScriptBuildPhase section */
+ 
+ /* Begin PBXSourcesBuildPhase section */
+@@ -440,7 +459,7 @@
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+ 				INFOPLIST_FILE = "Host-Info.plist";
+-				INFOPLIST_KEY_CFBundleDisplayName = "Glass Act Host";
++				INFOPLIST_KEY_CFBundleDisplayName = "$(DUO_HOST_NAME)";
+ 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+ 				INFOPLIST_KEY_LSUIElement = YES;
+ 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Brian Lopez. MIT License.";
+@@ -452,7 +471,7 @@
+ 				PRODUCT_NAME = "Glass Act Host";
+ 				SWIFT_VERSION = 6.0;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Glass Act Host listens for Glass Act Viewers on your local network to share this screen.";
++				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "$(DUO_HOST_NAME) listens for Glass Act Viewers on your local network to share this screen.";
+ 			};
+ 			name = Debug;
+ 		};
+@@ -465,7 +484,7 @@
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+ 				INFOPLIST_FILE = "Host-Info.plist";
+-				INFOPLIST_KEY_CFBundleDisplayName = "Glass Act Host";
++				INFOPLIST_KEY_CFBundleDisplayName = "$(DUO_HOST_NAME)";
+ 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+ 				INFOPLIST_KEY_LSUIElement = YES;
+ 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Brian Lopez. MIT License.";
+@@ -477,7 +496,7 @@
+ 				PRODUCT_NAME = "Glass Act Host";
+ 				SWIFT_VERSION = 6.0;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Glass Act Host listens for Glass Act Viewers on your local network to share this screen.";
++				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "$(DUO_HOST_NAME) listens for Glass Act Viewers on your local network to share this screen.";
+ 			};
+ 			name = Release;
+ 		};
+diff --git a/Apps/Host-Info.plist b/Apps/Host-Info.plist
+index 1e97b0a..a35019f 100644
+--- a/Apps/Host-Info.plist
++++ b/Apps/Host-Info.plist
+@@ -2,6 +2,10 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
++	<key>CFBundleName</key>
++	<string>$(DUO_HOST_NAME)</string>
++	<key>CFBundleDisplayName</key>
++	<string>$(DUO_HOST_NAME)</string>
+ 	<key>GlassActCommit</key>
+ 	<string>$(GLASSACT_COMMIT)</string>
+ 	<key>SUFeedURL</key>
+diff --git a/Apps/Host/ApprovalAlert.swift b/Apps/Host/ApprovalAlert.swift
+index 145f134..ad424bb 100644
+--- a/Apps/Host/ApprovalAlert.swift
++++ b/Apps/Host/ApprovalAlert.swift
+@@ -23,7 +23,7 @@ enum ApprovalAlert {
+                 A program is connecting as a Glass Act agent. With control, it can see this screen \
+                 and use its mouse and keyboard on its own — now and whenever it reconnects. While \
+                 it works, the menu bar shows it, your own mouse and keyboard always win, and you \
+-                can pause it from the Glass Act Host menu. View Only lets it watch without control.
++                can pause it from the \(HostName.display) menu. View Only lets it watch without control.
+ 
+                 Allow only if the agent shows this code:
+                 """
+diff --git a/Apps/Host/ApprovedViewersView.swift b/Apps/Host/ApprovedViewersView.swift
+index 2480c18..a4cb111 100644
+--- a/Apps/Host/ApprovedViewersView.swift
++++ b/Apps/Host/ApprovedViewersView.swift
+@@ -45,7 +45,7 @@ struct ApprovedViewersView: View {
+                     ContentUnavailableView {
+                         Label("No Approved Viewers", systemImage: "person.2.slash")
+                     } description: {
+-                        Text("The first time a viewer or an agent connects, Glass Act Host asks you to approve it. "
++                        Text("The first time a viewer or an agent connects, \(HostName.display) asks you to approve it. "
+                              + "Approved ones appear here.")
+                     }
+                     .frame(maxWidth: .infinity, minHeight: 220)
+diff --git a/Apps/Host/HostApp.swift b/Apps/Host/HostApp.swift
+index 4705db1..f7e3d34 100644
+--- a/Apps/Host/HostApp.swift
++++ b/Apps/Host/HostApp.swift
+@@ -99,7 +99,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+                 self?.phaseChanged()
+             }
+         }
+-        crashReporter = CrashReporter(appName: "Glass Act Host", prefix: "host") { [weak self] text in
++        crashReporter = CrashReporter(appName: HostName.display, prefix: "host") { [weak self] text in
+             self?.controller.onStatus(text)
+         }
+         crashReporter.onNotice = { [weak self] notice in self?.crashNoticeChanged(notice) }
+@@ -178,7 +178,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         window.styleMask = [.titled, .closable, .fullSizeContentView]
+         window.titlebarAppearsTransparent = true
+         window.titleVisibility = .hidden
+-        window.title = "Glass Act Host Setup"
++        window.title = "\(HostName.display) Setup"
+         window.isMovableByWindowBackground = true
+         window.isReleasedWhenClosed = false
+         window.delegate = self
+@@ -246,7 +246,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         window.styleMask = [.titled, .closable, .fullSizeContentView]
+         window.titlebarAppearsTransparent = true
+         window.titleVisibility = .hidden
+-        window.title = "Glass Act Host"
++        window.title = HostName.display
+         window.isMovableByWindowBackground = true
+         window.isReleasedWhenClosed = false
+         window.delegate = self
+@@ -277,7 +277,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         case (false, false): "Screen recording and device control are off"
+         case (false, true): "Screen recording is off — viewers can’t see this screen"
+         case (true, false): "Device control is off — viewers can watch but not control"
+-        case (true, true): "Restart Glass Act Host to start recording"
++        case (true, true): "Restart \(HostName.display) to start recording"
+         }
+     }
+ 
+@@ -294,17 +294,17 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         let (symbol, description): (String, String)
+         switch (identityError != nil, controller.phase) {
+         case (true, _):
+-            (symbol, description) = ("rectangle.on.rectangle.slash", "Glass Act Host can’t start")
++            (symbol, description) = ("rectangle.on.rectangle.slash", "\(HostName.display) can’t start")
+         case (_, .viewerConnected) where controller.agentAccess.snapshot.agentActive:
+-            (symbol, description) = ("cursorarrow.rays", "Glass Act Host — an agent is using this Mac")
++            (symbol, description) = ("cursorarrow.rays", "\(HostName.display) — an agent is using this Mac")
+         case (_, .viewerConnected):
+-            (symbol, description) = ("rectangle.fill.on.rectangle.fill", "Glass Act Host — sharing this screen")
++            (symbol, description) = ("rectangle.fill.on.rectangle.fill", "\(HostName.display) — sharing this screen")
+         case (_, .needsScreenRecording):
+-            (symbol, description) = ("rectangle.on.rectangle.slash", "Glass Act Host needs Screen Recording")
++            (symbol, description) = ("rectangle.on.rectangle.slash", "\(HostName.display) needs Screen Recording")
+         case (_, .stopped):
+-            (symbol, description) = ("rectangle.on.rectangle.slash", "Glass Act Host — sharing is off")
++            (symbol, description) = ("rectangle.on.rectangle.slash", "\(HostName.display) — sharing is off")
+         case (_, .starting), (_, .listening):
+-            (symbol, description) = ("rectangle.on.rectangle", "Glass Act Host — ready; not capturing until a viewer connects")
++            (symbol, description) = ("rectangle.on.rectangle", "\(HostName.display) — ready; not capturing until a viewer connects")
+         }
+         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+         image?.isTemplate = true
+@@ -334,7 +334,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+                                                    "Getting ready for viewers")
+             case .needsScreenRecording:
+                 (tint, symbol, title, subtitle) = (.systemOrange, "exclamationmark", "Screen Recording Is Off",
+-                                                   "Allow Glass Act Host in Privacy & Security")
++                                                   "Allow \(HostName.display) in Privacy & Security")
+             case .listening:
+                 let reach = HostPresence.visibleNearby ? "Viewers nearby can connect to “\(HostPresence.computerName)”"
+                                                        : "Viewers can connect to \(HostPresence.localAddress)"
+@@ -361,7 +361,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+                                                    "Sharing This Screen", "A viewer connected \(since)")
+             case .stopped:
+                 (tint, symbol, title, subtitle) = (.systemGray, "pause.fill", "Not Listening",
+-                                                   "Quit and reopen Glass Act Host to let viewers connect")
++                                                   "Quit and reopen \(HostName.display) to let viewers connect")
+             }
+         }
+         header.update(symbol: symbol, tint: tint, title: title, subtitle: subtitle)
+@@ -453,7 +453,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         let login = item("Open at Login", symbol: "power", action: #selector(toggleOpenAtLogin),
+                          subtitle: OpenAtLogin.needsApproval ? "Switched off in Login Items" : nil)
+         login.state = OpenAtLogin.isEnabled ? .on : .off
+-        login.toolTip = "Starts Glass Act Host when you log in, so viewers can reach this Mac after a restart"
++        login.toolTip = "Starts \(HostName.display) when you log in, so viewers can reach this Mac after a restart"
+         menu.addItem(login)
+         menu.addItem(agentsItem())
+         menu.addItem(item("Permissions…", symbol: "lock.shield", action: #selector(showSetupFromMenu)))
+@@ -464,14 +464,14 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+ 
+         menu.addItem(developerItem())
+         menu.addItem(.separator())
+-        menu.addItem(item("About Glass Act Host", symbol: nil, action: #selector(showAbout)))
++        menu.addItem(item("About \(HostName.display)", symbol: nil, action: #selector(showAbout)))
+         if updater?.isEnabled == true {
+             menu.addItem(updater.menuItem())
+             menu.addItem(updater.prereleaseMenuItem())
+         }
+         menu.addItem(item("Uninstall Glass Act…", symbol: nil, action: #selector(showUninstall)))
+         menu.addItem(.separator())
+-        let quit = NSMenuItem(title: "Quit Glass Act Host", action: #selector(NSApplication.terminate(_:)),
++        let quit = NSMenuItem(title: "Quit \(HostName.display)", action: #selector(NSApplication.terminate(_:)),
+                               keyEquivalent: "q")
+         menu.addItem(quit)
+     }
+@@ -758,8 +758,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+             nil
+         }
+         let config = UninstallConfig(
+-            appName: "Glass Act Host",
+-            subtitle: "Removes Glass Act Host’s key, data, preferences, and login item, and moves the app to the Trash.",
++            appName: HostName.display,
++            subtitle: "Removes \(HostName.display)’s key, data, preferences, and login item, and moves the app to the Trash.",
+             activeSessionWarning: controller.hasViewer
+                 ? "A viewer is currently connected and will be disconnected."
+                 : nil,
+@@ -769,11 +769,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+                 .init(symbol: "folder.fill", tint: .blue, title: "Host Data & Logs",
+                       detail: "Approved viewers, agent activity log, recorded traces, uploaded viewer logs, and crash reports. Your glassact CLI files are kept."),
+                 .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences & Login Item",
+-                      detail: "Glass Act Host settings and its Open at Login entry."),
++                      detail: "\(HostName.display) settings and its Open at Login entry."),
+                 .init(symbol: "trash.fill", tint: .red, title: "Glass Act Host.app",
+                       detail: "Moved to the Trash."),
+             ],
+-            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. Remove Glass Act Host from "
++            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. Remove \(HostName.display) from "
+                 + "\(HostPermissions.PaneName.screenRecording) and \(UninstallConfig.deviceControlPaneName) in System Settings.",
+             privacyActions: [
+                 .init(title: "Screen Recording…", anchor: "Privacy_ScreenCapture"),
+@@ -781,7 +781,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+             ],
+             defaultOpenPrivacy: permissions.screenRecording || permissions.accessibility,
+             defaultPrivacyAnchor: privacyAnchor,
+-            fallbackTitle: "Glass Act Host Data Removed",
++            fallbackTitle: "\(HostName.display) Data Removed",
+             fallbackDetail: "All Host data, preferences, and keys were removed, but macOS couldn’t move the app "
+                 + "to the Trash automatically. Drag Glass Act Host from Finder to the Trash, then quit."
+         )
+@@ -800,7 +800,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
+         window.styleMask = [.titled, .closable, .fullSizeContentView]
+         window.titlebarAppearsTransparent = true
+         window.titleVisibility = .hidden
+-        window.title = "Uninstall Glass Act Host"
++        window.title = "Uninstall \(HostName.display)"
+         window.isMovableByWindowBackground = true
+         window.isReleasedWhenClosed = false
+         window.delegate = self
+diff --git a/Apps/Host/HostPresence.swift b/Apps/Host/HostPresence.swift
+index 237be41..faf4ef2 100644
+--- a/Apps/Host/HostPresence.swift
++++ b/Apps/Host/HostPresence.swift
+@@ -20,6 +20,15 @@ enum HostPresence {
+     }
+ }
+ 
++/// Duo Desktop build: the name a person sees for this Host (menu, windows,
++/// alerts, notices). It comes from the bundle's display name, which is set in
++/// ONE place: DUO_HOST_NAME in Apps/Signing.xcconfig. The bundle id, the file
++/// name and the executable stay "Glass Act Host" so grants and updates carry.
++enum HostName {
++    static let display: String =
++        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? ProcessInfo.processInfo.processName
++}
++
+ /// Open at Login, so a Mac that restarts is reachable again once someone
+ /// logs in. System Settings › General › Login Items is the source of truth:
+ /// the user can switch it off there and the menu follows. It defaults to
+diff --git a/Apps/Host/SetupView.swift b/Apps/Host/SetupView.swift
+index a0fc557..229f848 100644
+--- a/Apps/Host/SetupView.swift
++++ b/Apps/Host/SetupView.swift
+@@ -17,11 +17,11 @@ struct SetupView: View {
+                     .resizable()
+                     .frame(width: 72, height: 72)
+                     .accessibilityHidden(true)
+-                Text(isRecheck ? "Glass Act Host Needs Your Attention" : "Set Up Glass Act Host")
++                Text(isRecheck ? "\(HostName.display) Needs Your Attention" : "Set Up \(HostName.display)")
+                     .font(.title2.weight(.semibold))
+                 Text(isRecheck
+-                     ? "Some permissions Glass Act Host uses were turned off. Viewers won’t work fully until they’re back on."
+-                     : "Glass Act Host shares this Mac’s screen with Glass Act Viewer. Give it these permissions now, "
++                     ? "Some permissions \(HostName.display) uses were turned off. Viewers won’t work fully until they’re back on."
++                     : "\(HostName.display) shares this Mac’s screen with Glass Act Viewer. Give it these permissions now, "
+                         + "so the first viewer just works.")
+                     .font(.callout)
+                     .foregroundStyle(.secondary)
+@@ -82,7 +82,7 @@ struct SetupView: View {
+             return .unavailable("Not allowed on this Mac")
+         }
+         if permissions.captureNeedsRelaunch {
+-            return .restart("Restart Glass Act Host")
++            return .restart("Restart \(HostName.display)")
+         }
+         return permissions.screenRecording ? .granted("Allowed") : .needed("Allow…")
+     }
+@@ -150,13 +150,13 @@ private struct PermissionRow: View {
+                     .foregroundStyle(.secondary)
+                     .fixedSize(horizontal: false, vertical: true)
+                 if case .unavailable = state {
+-                    Text("This Mac’s administrator doesn’t allow screen recording, so Glass Act Host can’t share it.")
++                    Text("This Mac’s administrator doesn’t allow screen recording, so \(HostName.display) can’t share it.")
+                         .font(.caption)
+                         .foregroundStyle(.orange)
+                         .fixedSize(horizontal: false, vertical: true)
+                 }
+                 if case .restart = state {
+-                    Text("Turned it on? macOS applies it the next time Glass Act Host opens.")
++                    Text("Turned it on? macOS applies it the next time \(HostName.display) opens.")
+                         .font(.caption)
+                         .foregroundStyle(.orange)
+                         .fixedSize(horizontal: false, vertical: true)
+diff --git a/Apps/Signing.xcconfig b/Apps/Signing.xcconfig
+index 2b8b088..0549b5f 100644
+--- a/Apps/Signing.xcconfig
++++ b/Apps/Signing.xcconfig
+@@ -19,6 +19,11 @@
+ DEVELOPMENT_TEAM =
+ GLASSACT_BUNDLE_PREFIX = app.glassact
+ 
++// Duo Desktop build: the Host's name as people see it (bundle display name and
++// name, menu, windows, alerts). Change it here only. Not the file name, the
++// executable or the bundle id: those stay, so grants and updates carry.
++DUO_HOST_NAME = Glass Act Host for Duo Desktop
++
+ #include? "Signing.local.xcconfig"
+ 
+ // Entitlements (DESIGN §13), per app in Shared/<target>.entitlements:
+diff --git a/Sources/GlassActShare/HostDisplayName.swift b/Sources/GlassActShare/HostDisplayName.swift
+new file mode 100644
+index 0000000..fe77b9a
+--- /dev/null
++++ b/Sources/GlassActShare/HostDisplayName.swift
+@@ -0,0 +1,10 @@
++import Foundation
++
++/// Duo Desktop build: the Host's name as a person sees it, for the status
++/// lines this library writes. It is the running bundle's display name (set
++/// once, DUO_HOST_NAME in Apps/Signing.xcconfig); outside an app bundle (a
++/// test host, tests) it falls back to "Glass Act Host".
++public enum HostDisplayName {
++    public static let current: String =
++        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Glass Act Host"
++}
+diff --git a/Sources/GlassActShare/HostShareServer.swift b/Sources/GlassActShare/HostShareServer.swift
+index 96d4012..bb0f62f 100644
+--- a/Sources/GlassActShare/HostShareServer.swift
++++ b/Sources/GlassActShare/HostShareServer.swift
+@@ -399,7 +399,7 @@ public final class HostShareServer: @unchecked Sendable {
+             return true
+         }
+         if shouldWarn {
+-            emitStatus("remote input needs Device Control and Data Access — allow Glass Act Host in System Settings › Privacy & Security")
++            emitStatus("remote input needs Device Control and Data Access — allow \(HostDisplayName.current) in System Settings › Privacy & Security")
+             DispatchQueue.main.async { [weak self] in self?.onPermissionProblem() }
+         }
+         return false
+@@ -640,7 +640,7 @@ public final class HostShareServer: @unchecked Sendable {
+     }
+ 
+     public func pauseAgent() {
+-        agentAccess.pause("paused from the Glass Act Host menu")
++        agentAccess.pause("paused from the \(HostDisplayName.current) menu")
+         agentAudit.log("\(agentTag) paused by the person at this Mac")
+     }
+ 
+@@ -1075,7 +1075,7 @@ public final class HostShareServer: @unchecked Sendable {
+                         self.emitStatus("screen locked (viewer disconnected)")
+                     } else {
+                         self.emitStatus("couldn't lock the screen — neither login.framework's lock nor ⌃⌘Q locked it "
+-                                        + "within 3 s (does Glass Act Host have Device Control?)")
++                                        + "within 3 s (does \(HostDisplayName.current) have Device Control?)")
+                     }
+                 }
+             }
+diff --git a/Sources/GlassActShare/HostWindowController.swift b/Sources/GlassActShare/HostWindowController.swift
+index 34b724b..dfc012c 100644
+--- a/Sources/GlassActShare/HostWindowController.swift
++++ b/Sources/GlassActShare/HostWindowController.swift
+@@ -601,7 +601,7 @@ public final class HostWindowController: @unchecked Sendable {
+     private func resizeHostWindow(_ window: SCWindow, toPoints size: CGSize) {
+         guard size.width >= 1, size.height >= 1 else { return }
+         guard environment.ensureAccessibility() else {
+-            environment.onStatus("resize needs Device Control and Data Access — allow Glass Act Host in System Settings › Privacy & Security")
++            environment.onStatus("resize needs Device Control and Data Access — allow \(HostDisplayName.current) in System Settings › Privacy & Security")
+             return
+         }
+         guard let ax = sharedAX(for: window) else {

@@ -18,6 +18,7 @@ struct MacListScreen: View {
     @State private var confirmLockOff = false
     @AppStorage(TrackpadSide.storageKey) private var trackpadSide: TrackpadSide = .standard
     @AppStorage(KeyFeedback.hapticsKey) private var keyboardHaptics = false
+    @AppStorage(TouchKeyboardLayout.Arrangement.storageKey) private var ownKeyboard: TouchKeyboardLayout.Arrangement = .qwerty
 
     var body: some View {
         NavigationStack {
@@ -119,7 +120,21 @@ struct MacListScreen: View {
                     Text("A light tap when you press our keys, the click buttons or the trackpad.")
                 }
 
-                // This phone" information at the bottom."
+                // Dvorak: the letter order of our own keyboard (no stored value: QWERTY).
+                Section {
+                    LabeledContent("Our Keyboard") {
+                        Picker("Our Keyboard", selection: $ownKeyboard) {
+                            ForEach(TouchKeyboardLayout.Arrangement.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented).fixedSize()
+                        .accessibilityIdentifier("ownKeyboardArrangement")
+                    }
+                    .accessibilityElement(children: .contain)
+                } footer: {
+                    Text("The letter order of our on-screen keyboard.")
+                }
+
+                // The "this phone" information at the bottom.
                 Section {
                     LabeledContent("Key") {
                         Text(model.viewerKeyString.isEmpty ? "None" : model.viewerKeyString)
@@ -1297,6 +1312,8 @@ final class SessionParts {
 
     init(sink: any InputSink) {
         let keys = MacKeyboardEngine(sink: sink)
+        // Only a Glass Act session's door (`InputGate`) carries characters in `b`; JetKVM and Remote Desktop do not.
+        keys.sendsCharacters = sink is InputGate
         keyboard = KeyboardState(engine: keys)
         trackpad = TrackpadEngine(sink: sink)
         touch = DirectTouchEngine(sink: sink)
