@@ -23,6 +23,11 @@ enum MacTyping {
         return map
     }()
 
+    /// Key code → the character that key types without Shift, from the same keys.
+    static let unshifted: [UInt16: Character] = Dictionary(
+        keys.filter { $0.value.ownFlags & MacKeyFlags.shift == 0 }.map { ($0.value.code, $0.key) },
+        uniquingKeysWith: { a, _ in a })
+
     /// One typed character as a key down and up. A character with no US key (é, emoji) is not sent: Glass Act's
     /// viewer library has no public text-input call for the app to use.
     @discardableResult

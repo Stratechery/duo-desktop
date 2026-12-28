@@ -89,6 +89,40 @@ final class DvorakCharacterFieldTests: XCTestCase {
         XCTAssertEqual(r.events, want)
     }
 
+    // 2. Punctuation in a Command or Control shortcut carries what its key types without Shift; x and a as before.
+    func testShortcutPunctuationCarriesItsBase() {
+        let (e, r) = glassAct()
+        e.tapModifier(.command); type(",", e)
+        e.tapModifier(.command); type("<", e)
+        e.tapModifier(.command); e.tapModifier(.shift); type(",", e)
+        e.tapModifier(.control); type("/", e)
+        e.tapModifier(.command); type("+", e)
+        e.tapModifier(.command); type("!", e)
+        let want: [InputEvent] =
+            [down(55, cmdF)] + press(43, cmdF, -44) + [up(55, 0)]
+            + [down(55, cmdF)] + press(43, cmdF | shiftF, -44) + [up(55, 0)]
+            + [down(56, shiftF), down(55, shiftF | cmdF)] + press(43, cmdF | shiftF, -44) + [up(55, shiftF), up(56, 0)]
+            + [down(59, controlF)] + press(44, controlF, -47) + [up(59, 0)]
+            + [down(55, cmdF)] + press(24, cmdF | shiftF, -61) + [up(55, 0)]
+            + [down(55, cmdF)] + press(18, cmdF | shiftF, -49) + [up(55, 0)]
+        XCTAssertEqual(r.events, want)
+    }
+
+    // 2. Space, return and tab stay by position in a shortcut; every US punctuation key has a base.
+    func testShortcutPunctuationBases() {
+        for c in [" ", "\n", "\t", "é"] as [Character] {
+            XCTAssertEqual(MacKeyboardEngine.shortcutPunctuation(c, shift: true), 0, "\(c.debugDescription)")
+        }
+        let pairs: [(Character, Character)] = [("-", "_"), ("=", "+"), ("[", "{"), ("]", "}"), ("\\", "|"), (";", ":"),
+                                               ("'", "\""), (",", "<"), (".", ">"), ("/", "?"), ("`", "~"), ("7", "&")]
+        for (plain, shifted) in pairs {
+            let b = -Int(plain.unicodeScalars.first!.value)
+            XCTAssertEqual(MacKeyboardEngine.shortcutPunctuation(plain, shift: false), b, "\(plain)")
+            XCTAssertEqual(MacKeyboardEngine.shortcutPunctuation(shifted, shift: true), b, "\(shifted)")
+            XCTAssertEqual(MacKeyboardEngine.shortcutPunctuation(shifted, shift: false), 0, "\(shifted) without Shift")
+        }
+    }
+
     // 2. The app switcher open: typed letters are chords with the base letter.
     func testSwitcherOpenTypedLetterIsChord() {
         let (e, r) = glassAct()

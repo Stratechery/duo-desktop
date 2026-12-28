@@ -340,13 +340,28 @@ final class HardwareKeysTests: XCTestCase {
         }
     }
 
-    /// A chord on a key with no letter or digit base (`b` 0) does not repeat; a digit chord does (band digits do).
+    /// ⌘⇧, sends base "," whether Apple gives "<" or ","; a symbol the US keyboard has only with Shift, typed without
+    /// it (another hardware layout), goes by position.
+    func testCommandPunctuation() {
+        for chars in ["<", ","] {
+            let (e, r, h) = glassAct()
+            XCTAssertTrue(h.began(usage: 0x36, modifiers: [.command, .shift], charactersIgnoringModifiers: chars, engine: e))
+            XCTAssertTrue(h.ended(usage: 0x36))
+            XCTAssertEqual(r.events, [down(43, cmdF | shiftF, -44), up(43, cmdF | shiftF, -44)])
+        }
+        let (e, r, h) = glassAct()
+        XCTAssertTrue(h.began(usage: 0x1E, modifiers: .command, charactersIgnoringModifiers: "&", engine: e))
+        XCTAssertTrue(h.ended(usage: 0x1E))
+        XCTAssertEqual(r.events, [down(18, cmdF), up(18, cmdF)])
+    }
+
+    /// A chord on a key with no letter or digit base does not repeat; a digit chord does (band digits do).
     func testChordRepeatsOnlyOnLetterOrDigit() {
         let (e, r, h, c) = glassActClock()
         XCTAssertTrue(h.began(usage: 0x36, modifiers: .command, charactersIgnoringModifiers: ",", engine: e))
         c.advance(by: held)
         XCTAssertTrue(h.ended(usage: 0x36))
-        XCTAssertEqual(r.events, [down(43, cmdF), up(43, cmdF)])
+        XCTAssertEqual(r.events, [down(43, cmdF, -44), up(43, cmdF, -44)])
         XCTAssertTrue(h.began(usage: 0x1E, modifiers: .command, charactersIgnoringModifiers: "1", engine: e))
         c.advance(by: 0.5)
         XCTAssertTrue(h.ended(usage: 0x1E))

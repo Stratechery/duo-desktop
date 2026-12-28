@@ -6,8 +6,8 @@ import UIKit
 ///
 /// Handled here:
 /// - Command or Control chords: the key by position (`x`), the chord's flags, and INPUT's `b` = minus the base
-///   character from `charactersIgnoringModifiers` (lowercase for a Latin letter, or a digit; 0 for anything else,
-///   as `MacKeyboardEngine.characterField`), so a patched Host finds the shortcut on the Mac's own layout.
+///   character from `charactersIgnoringModifiers` (lowercase for a Latin letter, a digit, or punctuation; 0 for
+///   anything else, as `MacKeyboardEngine.characterField`), so a patched Host finds the shortcut on the Mac's own layout.
 /// - Named keys (esc, arrows, F1-F12, forward delete, home, end) by position, `b` = 0, with any held modifiers.
 ///
 /// Each handled press is kept as it was sent on its down, and its up (or cancellation) sends that same key, code,
@@ -15,7 +15,7 @@ import UIKit
 /// so the session's release-all (rotation, leaving the front, pause, connection end) sends its up exactly once.
 ///
 /// A held press repeats as the band's keys do: the named keys by the band's own `MacKey.repeats` (arrows and
-/// forward delete yes; esc, home, end and the F-keys no) and a chord when its base is a letter or digit (`b` < 0).
+/// forward delete yes; esc, home, end and the F-keys no) and a chord when its base is a letter or digit.
 ///
 /// Outside a Glass Act session (`MacKeyboardEngine.sendsCharacters` off: JetKVM, Remote Desktop) nothing is handled,
 /// so those keep today's behaviour exactly.
@@ -48,8 +48,10 @@ final class HardwareKeys {
         } else if modifiers.contains(.command) || modifiers.contains(.control), let c = Self.macCode[usage] {
             code = c
             ownFlags = 0
-            b = Self.chordBase(charactersIgnoringModifiers)
-            repeats = b < 0 // a chord on a letter or digit, as the band's letters and digits repeat
+            let base = Self.chordBase(charactersIgnoringModifiers)
+            repeats = base < 0 // a chord on a letter or digit, as the band's letters and digits repeat
+            b = base < 0 || charactersIgnoringModifiers.count != 1 ? base
+                : MacKeyboardEngine.shortcutPunctuation(charactersIgnoringModifiers.first!, shift: modifiers.contains(.shift))
         } else {
             return false
         }
