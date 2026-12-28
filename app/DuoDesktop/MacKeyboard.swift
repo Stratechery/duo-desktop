@@ -662,8 +662,8 @@ final class MacKeyboardEngine {
     /// INPUT's `b` for a key down, by the plan's contract ("The two kinds of `b`", app rules): 0 (by position) for a
     /// key with no character, for space, return and tab, outside a Glass Act session, and for a character made of
     /// more than one scalar. With no modifier latched or held down and the app switcher closed, the character itself (completed
-    /// text, `b` > 0). Otherwise a chord: minus the base character for a letter (lowercase) or a digit, 0 for any
-    /// other character.
+    /// text, `b` > 0). Otherwise a chord: minus the base character for a letter (lowercase) or a digit, and for
+    /// punctuation in a Command or Control shortcut (`shortcutPunctuation`); 0 for any other character.
     private func characterField(_ text: Character?, key: MacKey) -> Int {
         guard sendsCharacters, let text, text.unicodeScalars.count == 1, let s = text.unicodeScalars.first,
               !Self.positionalKeyIDs.contains(key.id) else { return 0 }
@@ -673,7 +673,22 @@ final class MacKeyboardEngine {
         guard s.isASCII else { return 0 }
         if ("a"..."z").contains(s) || ("0"..."9").contains(s) { return -Int(s.value) }
         if ("A"..."Z").contains(s) { return -Int(s.value + 32) }
-        return 0
+        // The modifiers held: by latches, by keys still down for one turned off since, or by the app switcher (⌘).
+        var held = activeModifiers.union(KeyMap.Modifier(modifiersDown))
+        if switcherOpen { held.insert(switcherModifier) }
+        guard held.contains(.command) || held.contains(.control) else { return 0 }
+        return Self.shortcutPunctuation(text, shift: held.contains(.shift) || key.ownFlags & MacKeyFlags.shift != 0)
+    }
+
+    /// INPUT's `b` for a punctuation key in a Command or Control shortcut: minus what the key types without Shift
+    /// ("," for ⌘, and for ⌘⇧, typed as "<"), so ⌘, is still ⌘, on a Mac whose comma is on another key (Dvorak).
+    /// Space, return and tab are 0 (by position), and so is a character with no US key, or one that needs Shift there
+    /// when Shift is not held (a hardware keyboard with another layout).
+    static func shortcutPunctuation(_ c: Character, shift: Bool) -> Int {
+        guard let key = MacTyping.keys[c], !positionalKeyIDs.contains(key.id) else { return 0 }
+        guard key.ownFlags & MacKeyFlags.shift != 0 else { return -Int(c.unicodeScalars.first!.value) }
+        guard shift, let base = MacTyping.unshifted[key.code] else { return 0 }
+        return -Int(base.unicodeScalars.first!.value)
     }
 
     private static let positionalKeyIDs: Set<String> = [
