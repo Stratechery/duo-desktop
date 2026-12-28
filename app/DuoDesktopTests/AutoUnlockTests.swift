@@ -407,4 +407,134 @@ final class AutoUnlockTests: XCTestCase {
         XCTAssertEqual(sent().count, 1)
         model.disconnect()
     }
+
+    // MARK: Glass Act's own Host: the lock comes as HOST_NOTICE, never SCREEN_LOCK
+
+    private var locked: UInt8 { SessionModel.screenLockedNotice }
+
+    /// Claim: on connect to a locked Mac (the notice, then "available"), the password is sent once; the all-clear is
+    /// the success.
+    func testStockHostLockedOnConnectSendsOnce() {
+        let k = FakeKeychain()
+        let (model, mac, sent) = session(k)
+        AutoUnlockFailures.recordMiss(mac.id, in: defaults)
+        model.noteHostNotice(locked)
+        XCTAssertEqual(model.macLocked, true)
+        XCTAssertTrue(sent().isEmpty, "the Host has not said it can type yet")
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertEqual(sent(), [Array(word.utf8)])
+        model.noteUnlockState(UnlockState.typed)
+        model.noteHostNotice(HostNotice.none)
+        XCTAssertEqual(model.macLocked, false)
+        XCTAssertFalse(model.unlockInFlight)
+        XCTAssertEqual(AutoUnlockFailures.misses(mac.id, in: defaults), 0, "a success clears the count")
+        model.disconnect()
+    }
+
+    /// Claim: that Host says nothing about an unlocked screen on connect; "available" alone means unlocked (nothing
+    /// sent, the outer screen on the dialog spot), and a lock during the session is still unlocked, once.
+    func testStockHostUnlockedOnConnectThenLocks() {
+        let k = FakeKeychain()
+        let (model, _, sent) = session(k)
+        XCTAssertTrue(model.outerOpensOnPassword, "nothing said yet")
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertEqual(model.macLocked, false)
+        XCTAssertFalse(model.outerOpensOnPassword)
+        XCTAssertTrue(sent().isEmpty)
+        model.noteHostNotice(locked)
+        XCTAssertEqual(sent().count, 1)
+        model.noteHostNotice(locked)
+        XCTAssertEqual(sent().count, 1)
+        model.disconnect()
+    }
+
+    /// Claim: a picture restart repeats the notice and "available". Still locked: nothing sent again. Unlocked during
+    /// the restart (its all-clear is dropped): "available" alone is the success, not a miss.
+    func testStockHostPictureRestart() {
+        let k = FakeKeychain()
+        let (model, mac, sent) = session(k)
+        model.noteHostNotice(locked)
+        model.noteUnlockState(UnlockState.available)
+        model.noteHostNotice(locked)
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertEqual(model.macLocked, true)
+        XCTAssertEqual(sent().count, 1)
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertEqual(model.macLocked, false)
+        model.unlockWaitEnded(macID: mac.id)
+        XCTAssertNil(model.unlockNotice)
+        XCTAssertEqual(AutoUnlockFailures.misses(mac.id, in: defaults), 0)
+        model.disconnect()
+    }
+
+    /// Claim: a locked Mac whose Host will not unlock for this phone says so, as before.
+    func testStockHostNotAllowedIsSaid() {
+        let k = FakeKeychain()
+        let (model, mac, sent) = session(k)
+        model.noteHostNotice(locked)
+        model.hostAnswerWaitEnded(macID: mac.id)
+        XCTAssertTrue(sent().isEmpty)
+        XCTAssertEqual(model.unlockNotice, AutoUnlockRules.notice(.hostCannotUnlock))
+        model.disconnect()
+    }
+
+    /// Claim: another user's session on the Mac's screen is not taken for an unlocked Mac or a lock to type into; back
+    /// at this user's lock screen, the notice goes and the password is sent.
+    func testStockHostAnotherUserOnScreen() {
+        let k = FakeKeychain()
+        let (model, _, sent) = session(k)
+        model.noteHostNotice(HostNotice.sessionOffScreen)
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertNil(model.macLocked)
+        XCTAssertNotNil(model.hostNotice)
+        XCTAssertTrue(sent().isEmpty)
+        model.noteHostNotice(locked)
+        XCTAssertNil(model.hostNotice)
+        XCTAssertEqual(sent().count, 1)
+        model.disconnect()
+    }
+
+    /// Claim: a Host that sends SCREEN_LOCK is believed on that alone, whatever its notices say (Glass Act Host for
+    /// Duo Desktop sends both).
+    func testScreenLockOutranksNotice() {
+        let k = FakeKeychain()
+        let (model, _, sent) = session(k)
+        model.noteHostNotice(locked) // on connect, just before its SCREEN_LOCK
+        model.noteScreenLock(true)
+        model.noteUnlockState(UnlockState.available)
+        XCTAssertEqual(sent().count, 1)
+        model.noteHostNotice(HostNotice.none)
+        XCTAssertEqual(model.macLocked, true, "SCREEN_LOCK has not said unlocked")
+        XCTAssertTrue(model.unlockInFlight)
+        model.noteScreenLock(false)
+        model.noteHostNotice(locked)
+        XCTAssertEqual(model.macLocked, false)
+        XCTAssertEqual(sent().count, 1)
+        model.disconnect()
+    }
+
+    /// Claim: an older Host that never reports locks stays "does not say" when it clears its other-user notice.
+    func testOlderHostClearedNoticeSaysNothingAboutTheLock() {
+        let k = FakeKeychain()
+        let (model, _, _) = session(k)
+        model.noteHostNotice(HostNotice.sessionOffScreen)
+        model.noteHostNotice(HostNotice.none)
+        XCTAssertNil(model.macLocked)
+        XCTAssertNil(model.hostNotice)
+        XCTAssertTrue(model.outerOpensOnPassword)
+        model.disconnect()
+    }
+
+    /// Claim: nothing the last connection's Host said about the lock carries into the next one.
+    func testLockReportStartsOverOnReconnect() {
+        let k = FakeKeychain()
+        let (model, mac, sent) = session(k)
+        model.noteScreenLock(true)
+        reconnect(model, mac)
+        XCTAssertEqual(model.macLocked, false, "nothing in force on this connection")
+        XCTAssertTrue(sent().isEmpty)
+        model.noteHostNotice(locked)
+        XCTAssertEqual(sent().count, 1, "notices count again")
+        model.disconnect()
+    }
 }

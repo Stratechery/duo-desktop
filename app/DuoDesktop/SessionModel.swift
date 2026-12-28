@@ -79,9 +79,16 @@ final class SessionModel {
     private var paceTimer: Timer?
     private var paceInFlight = false
     private(set) var hostNotice: String?
-    /// SCREEN_LOCK from the Mac's Host: true locked / at the login window, false not, nil = this Host does not say
-    /// (older Host).
+    /// Whether the Mac's screen is locked, as its Host says: true locked / at the login window, false not, nil = this
+    /// Host does not say (older Host). From SCREEN_LOCK (Glass Act Host for Duo Desktop) or, with a Host that never
+    /// sends that, HOST_NOTICE (Glass Act's own Host, `noteHostNotice`).
     private(set) var macLocked: Bool?
+    /// This connection's Host sent SCREEN_LOCK: it alone says whether the Mac is locked, HOST_NOTICE does not.
+    @ObservationIgnored private var hostSendsScreenLock = false
+    /// A HOST_NOTICE other than `none` came since the Host last said it can unlock (`noteUnlockState`).
+    @ObservationIgnored private var noticeSinceAvailable = false
+    /// HOST_NOTICE "the screen is locked", in Glass Act since v26.12; the pinned library has no name for it.
+    static let screenLockedNotice: UInt8 = 2
     /// The last TEXT_FOCUS from the Mac's Host (nil = never told).
     private(set) var textFocus: WireTextFocus?
     /// The horizontal view's keyboard rules (`AutoKeyboard`).
@@ -127,7 +134,39 @@ final class SessionModel {
 
     private var passwordPictureY: CGFloat { TypingFocusMap.passwordField.y * CGFloat(pictureSize.1) }
 
+    /// SCREEN_LOCK (0x63), from Glass Act Host for Duo Desktop: sent on connect and on every change.
     func noteScreenLock(_ locked: Bool) {
+        hostSendsScreenLock = true
+        setMacLocked(locked)
+    }
+
+    /// HOST_NOTICE (0x1D). Glass Act's own Host reports a locked screen only here; a Host that also sends SCREEN_LOCK
+    /// is believed on that instead.
+    func noteHostNotice(_ code: UInt8) {
+        noticeSinceAvailable = code != HostNotice.none
+        switch code {
+        case HostNotice.sessionOffScreen:
+            hostNotice = "This Mac switched to another user."
+        case Self.screenLockedNotice:
+            hostNotice = nil // back from another user, to this one's lock screen
+            if !hostSendsScreenLock { setMacLocked(true) }
+        case HostNotice.none:
+            hostNotice = nil
+            // "Nothing in force" means unlocked only from a Host known to report locks: it reported one, or it can
+            // unlock. An older Host clears "another user" the same way and never says whether the Mac is locked.
+            if !hostSendsScreenLock, macLocked != nil || hostCanUnlock { setMacLocked(false) }
+        default: break
+        }
+    }
+
+    /// A new connection, or none: what the last one's Host said no longer counts.
+    private func resetLockReport() {
+        macLocked = nil
+        hostSendsScreenLock = false
+        noticeSinceAvailable = false
+    }
+
+    private func setMacLocked(_ locked: Bool) {
         note("Mac \(locked ? "locked" : "unlocked")")
         macLocked = locked
         keyboardRules.lock(locked, passwordY: passwordPictureY)
@@ -182,6 +221,11 @@ final class SessionModel {
         switch state {
         case UnlockState.available:
             hostCanUnlock = true
+            // Glass Act's own Host says this on connect and each time it restarts the picture, after its notice if one
+            // is in force. It never says "none in force" then, so no notice before this means unlocked: on connect, and
+            // when the Mac unlocked during a restart (the Host drops that all-clear).
+            if !hostSendsScreenLock, !noticeSinceAvailable, macLocked != false { setMacLocked(false) }
+            noticeSinceAvailable = false
             tryAutoUnlock()
         case UnlockState.typed:
             note("unlock: the Host typed the saved password")
@@ -416,6 +460,7 @@ final class SessionModel {
         guard controller == nil, let mac else { return }
         pendingRedial?.cancel()
         pendingRedial = nil
+        resetLockReport() // a redial before the first picture comes here without ending the session
         // One key per Mac, whatever the address (plan §2): a different machine at either address is refused.
         let fingerprint = store.entry(mac.id)?.key ?? ""
         trustingOnFirstUse = fingerprint.isEmpty
@@ -463,11 +508,7 @@ final class SessionModel {
         }
         controller.onHostNotice = { [weak self, weak controller] code in
             guard let self, let controller, self.controller === controller else { return }
-            switch code {
-            case HostNotice.sessionOffScreen: self.hostNotice = "This Mac switched to another user."
-            case HostNotice.none: self.hostNotice = nil
-            default: break
-            }
+            self.noteHostNotice(code)
         }
         controller.onGeometryChanged = { [weak self, weak controller] w, h in
             guard let self, let controller, self.controller === controller,
@@ -735,7 +776,7 @@ final class SessionModel {
         grid = nil
         shapeDecision = LayoutShapeDecision()
         hostNotice = nil
-        macLocked = nil
+        resetLockReport()
         textFocus = nil
         resetUnlock()
         keyboardRules = AutoKeyboard()
@@ -764,7 +805,7 @@ final class SessionModel {
         controller = nil
         grid = nil
         hostNotice = nil
-        macLocked = nil
+        resetLockReport()
         textFocus = nil
         resetUnlock()
         keyboardRules = AutoKeyboard()
